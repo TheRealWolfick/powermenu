@@ -1,0 +1,329 @@
+@define-color base #191724;
+@define-color panelBg #131019;
+@define-color surface #1f1d2e;
+@define-color overlay #26233a;
+@define-color muted #6e6a86;
+@define-color subtle #908caa;
+@define-color text #e0def4;
+@define-color love #eb6f92;
+@define-color gold #f6c177;
+@define-color rose #ebbcba;
+@define-color pine #31748f;
+@define-color foam #9ccfd8;
+@define-color iris #c4a7e7;
+@define-color warn #ea896e;
+@define-color highlightLow #21202e;
+@define-color highlightMed #403d52;
+@define-color highlightHigh #524f67;
+/* Panel "light bulb" backlight — a warm gold-white hotspot diffusing out
+   through rich amber into a deep brassy brown at the edges. */
+@define-color bulbCore #f7e6c2;
+@define-color bulbMid #c99a54;
+@define-color bulbEdge #5c4526;
+
+* {
+  font-family: "Child's Hand", "Comic Sans MS", cursive, sans-serif;
+  color: @text;
+  font-size: 14px;
+}
+
+/* GTK windows default to an opaque theme background; every layer-shell
+   surface here must be explicitly transparent or the whole screen goes grey. */
+window {
+  background: transparent;
+}
+
+/* Flat dim over the whole screen, plus a near-black band hugging the outer
+   edge: solid for the first 60% of a 60px margin, then fading back to the
+   base dim over the final 40%. Two stacked inset shadows give that
+   two-stage falloff — a tight, barely-blurred core plus a wider, softer
+   tail — rather than one shadow's single blur gradient. */
+.backdrop {
+  background-color: alpha(black, 0.32);
+  box-shadow:
+    inset 0 0 8px 32px alpha(black, 0.88),
+    inset 0 0 40px 8px alpha(black, 0.55);
+}
+
+/* Each floating panel is its own layer-shell surface with compositor blur
+   behind it (see the Hyprland layerrule) — frosted glass over the desktop.
+   The panel itself carries no dark tint; instead a small gold-white "bulb"
+   sits behind the glass — like a lamp glowing through it — diffusing out
+   through rich amber into a deep brassy brown at the edges. Every panel
+   gets its own randomly-placed focal point via applyGlow() in glow.ts
+   (panelGlow() in Panels.tsx for standalone panels, one shared point per
+   group for clipboard/notifications/script buttons); the flat color here
+   is only the fallback before that JS override applies. */
+.panel-card {
+  background-color: alpha(@bulbEdge, 0.1);
+  border-radius: 14px;
+  border: 2.6px solid alpha(@bulbEdge, 0.75);
+  padding: 18px;
+}
+
+/* Power: no panel chrome at all, the buttons carry their own borders. */
+.borderless-panel {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+}
+
+/* Media: scaled up ~50%, controls close under the wave */
+.media-card {
+  padding: 26px 32px;
+}
+
+.player-title {
+  font-size: 19px;
+  color: @text;
+}
+
+.wave-slider {
+  margin: 4px 0;
+}
+
+.player-btn {
+  background-color: transparent;
+  border: 3px solid alpha(@text, 0.3);
+  border-radius: 999px;
+  padding: 12px;
+  min-width: 8px;
+  min-height: 8px;
+}
+
+.player-btn:hover {
+  background-color: alpha(@text, 0.12);
+  border-color: alpha(@text, 0.55);
+}
+
+.no-player {
+  color: @foam;
+  padding: 20px 0;
+  font-size: 19px;
+}
+
+/* Volume + brightness share one panel now, each a thin horizontal bar
+   like a studio level meter — filled portion in the media player's
+   accent color, empty portion dim. */
+.levels-card {
+  padding: 18px 20px;
+}
+
+.level-slider-h {
+  min-height: 4px;
+}
+
+.level-slider-h trough {
+  background-color: alpha(@text, 0.16);
+  border-radius: 999px;
+  min-height: 4px;
+}
+
+.level-slider-h trough highlight {
+  background-color: @foam;
+  border-radius: 999px;
+  min-height: 4px;
+}
+
+.level-slider-h slider {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  min-width: 10px;
+  min-height: 10px;
+}
+
+/* Wallpaper / script buttons: each its own square panel, not grouped */
+.script-btn {
+  padding: 16px;
+}
+
+.script-btn:hover {
+  background-color: alpha(@text, 0.1);
+  border-color: alpha(@text, 0.4);
+}
+
+/* Search: the biggest panel, neutral bordered entry, now beside the calendar */
+.search-card {
+  min-width: 460px;
+  min-height: 460px;
+  padding: 20px;
+}
+
+.search-entry,
+.search-entry:focus-within {
+  background: transparent;
+  border: 4px solid alpha(@text, 0.2);
+  border-radius: 10px;
+  padding: 8px 12px;
+  font-size: 15px;
+  outline: none;
+  box-shadow: none;
+}
+
+.search-entry text {
+  background: transparent;
+}
+
+.search-entry:focus-within {
+  border-color: alpha(@text, 0.45);
+}
+
+.search-result {
+  background-color: transparent;
+  border-radius: 10px;
+  padding: 8px;
+}
+
+.search-result:hover {
+  background-color: alpha(@text, 0.08);
+}
+
+.result-name {
+  font-weight: 600;
+  color: @text;
+  font-size: 14px;
+}
+
+.result-desc {
+  font-size: 11px;
+  color: @foam;
+}
+
+/* Clipboard items: each is its own layer-shell window now (so blur lands
+   only on the item, not a whole panel-shaped gap), fixed width, bordered. */
+.clipboard-item {
+  background-color: alpha(@bulbEdge, 0.1);
+  border: 2.6px solid alpha(@bulbEdge, 0.75);
+  border-radius: 10px;
+  padding: 8px 12px;
+}
+
+.clipboard-item:hover {
+  border-color: alpha(@text, 0.35);
+}
+
+.clipboard-item label {
+  font-size: 13px;
+}
+
+/* Image entries: the thumbnail fills the item edge-to-edge, no text padding. */
+.clipboard-item-image {
+  padding: 0;
+}
+
+/* Calendar: square-ish, large fonts, reserved events area below.
+   Selected day and "today" use the same accent as the media player. */
+.calendar-card {
+  min-width: 480px;
+  min-height: 560px;
+  padding: 24px;
+}
+
+.calendar {
+  min-height: 420px;
+  background: transparent;
+}
+
+.calendar,
+.calendar * {
+  font-size: 22px;
+}
+
+.calendar grid label:hover {
+  background-color: alpha(@text, 0.1);
+  border-radius: 999px;
+}
+
+.calendar grid label:selected {
+  background-color: @foam;
+  color: @panelBg;
+  border-radius: 999px;
+}
+
+.calendar grid label.today:not(:selected) {
+  border: 2px solid @foam;
+  border-radius: 999px;
+  background-color: transparent;
+}
+
+.events-section {
+  border-top: 2px solid alpha(@text, 0.14);
+  padding-top: 12px;
+}
+
+/* Notifications: same bordered-item treatment as clipboard, header line
+   inside each item stays colored to tell the two apart at a glance */
+.event-row {
+  background-color: alpha(@bulbEdge, 0.1);
+  border: 2.6px solid alpha(@bulbEdge, 0.75);
+  border-radius: 10px;
+  padding: 8px 12px;
+}
+
+.event-row:hover {
+  border-color: alpha(@text, 0.35);
+}
+
+.event-app {
+  font-size: 12px;
+  color: @foam;
+  text-transform: uppercase;
+}
+
+.event-summary {
+  font-size: 14px;
+  color: @text;
+}
+
+.no-events {
+  color: @foam;
+  padding: 6px 0;
+}
+
+/* Network: moved beside search, scrolls instead of growing unbounded */
+.network-card {
+  min-width: 320px;
+  padding: 16px;
+}
+
+.network-item {
+  background-color: transparent;
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+
+.network-item:hover {
+  background-color: alpha(@text, 0.08);
+}
+
+.network-pw-entry {
+  background: transparent;
+  border: 2px solid alpha(@text, 0.2);
+  border-radius: 8px;
+  padding: 4px 8px;
+  margin: 2px 10px 4px 10px;
+  outline: none;
+  box-shadow: none;
+}
+
+/* Power: icon-only, borderless fill, larger than the other icon buttons */
+.power-btn {
+  background-color: transparent;
+  border: 3px solid alpha(@text, 0.3);
+  border-radius: 999px;
+  padding: 18px;
+  min-width: 12px;
+  min-height: 12px;
+}
+
+.power-btn:hover {
+  background-color: alpha(@text, 0.12);
+  border-color: alpha(@text, 0.55);
+}
+
+.power-btn.armed {
+  border-color: @love;
+  background-color: alpha(@love, 0.18);
+}
