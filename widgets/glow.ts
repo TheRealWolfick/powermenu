@@ -1,44 +1,121 @@
+import GLib from "gi://GLib?version=2.0"
 import Gtk from "gi://Gtk?version=4.0"
-import { readAccentColor, watchAccentColor, blend, type Rgb } from "./walColor"
+import { readAccentColor, watchAccentColor, blend, matchHue, type Rgb } from "./walColor"
 
-// "Light bulb" backlight used behind panels and item rows: a gold-white
-// core diffusing out through rich amber into a deep brassy brown, staying
-// fully inside each widget's own bounds (never bled via box-shadow past a
-// border) so it reads as a lamp glowing through the translucent glass
-// rather than a shadow cast outward. Mirrors the fallback in style.css —
-// keep the two in sync.
-const CORE = "247,230,194" // @bulbCore
-const MID = "201,154,84" // @bulbMid
-const EDGE: Rgb = [92, 69, 38] // @bulbEdge
+// "Light bulb" backlight used behind panels and item rows: a bright core
+// diffusing out through a mid tone into a dark edge, staying fully inside
+// each widget's own bounds (never bled via box-shadow past a border) so it
+// reads as a lamp glowing through translucent glass rather than a shadow
+// cast outward. These are the *fallback* hues — a warm gold-white bulb —
+// used until the current wallpaper's accent color is known; once it is,
+// every stop is recolored onto that accent's hue via matchHue() below, so
+// the whole glow (not just the glass edge) reads as the wallpaper's theme
+// color while keeping this same bright->dark falloff. Mirrors the fallback
+// in style.css — keep the two in sync.
+const CORE_BASE: Rgb = [247, 230, 194] // @bulbCore
+const MID_BASE: Rgb = [201, 154, 84] // @bulbMid
+const EDGE_BASE: Rgb = [92, 69, 38] // @bulbEdge
 
-// The "glass" tone (EDGE, above) picks up a slight tint from the current
-// wallpaper's accent color — the lamp itself (CORE/MID) always stays warm
-// gold, but the pane it shines through subtly reflects whatever's on
-// screen. Border gets more of it than the fill since it's a thin line and
-// can afford to read more distinctly.
-const FILL_TINT_WEIGHT = 0.16
-const BORDER_TINT_WEIGHT = 0.38
+// How long a recolor takes to sweep from the old accent to the new one
+// after a wallpaper change, instead of snapping instantly.
+const TRANSITION_MS = 500
+const TICK_MS = 16
 
-function tintedEdge(weight: number): Rgb {
-  const accent = readAccentColor()
-  return accent ? blend(EDGE, accent, weight) : EDGE
+// The accent actually in use once any transition has settled — read lazily
+// on first use so a plain `import` of this module has no side effect.
+let stableAccent: Rgb | null = null
+let animFrom: Rgb | null = null
+let animTo: Rgb | null = null
+let animStartMs = 0
+let animSourceId = 0
+
+function easeInOut(t: number): number {
+  return t * t * (3 - 2 * t)
+}
+
+/** The accent color to paint with right now — mid-sweep during a transition. */
+function currentAccent(): Rgb | null {
+  if (animTo) {
+    const t = Math.min((GLib.get_monotonic_time() / 1000 - animStartMs) / TRANSITION_MS, 1)
+    return animFrom ? blend(animFrom, animTo, easeInOut(t)) : animTo
+  }
+  if (stableAccent === null) stableAccent = readAccentColor()
+  return stableAccent
 }
 
 // Widgets built once at startup (every standalone panel, the script
 // buttons) need to re-tint themselves when the wallpaper — and so the
-// accent color — changes; grouped items (clipboard/notifications) already
-// get a fresh read of it on every open since they're rebuilt each refresh.
-// Lazily started so a plain `import` of this module has no side effect.
+// accent color — changes; grouped items (clipboard/notifications) get a
+// fresh read of it on every open since they're rebuilt each refresh, but
+// also subscribe so an *already-open* stack still updates when a change
+// lands while it's showing (see Clipboard.tsx / Notifications.tsx).
 const accentSubscribers = new Set<() => void>()
+// The small, permanent set of widgets (standalone panels, script buttons —
+// never destroyed for the app's lifetime) that get repainted every
+// animation tick, at their existing focal point, for a smooth sweep.
+// Clipboard/notification rows are excluded on purpose: they're destroyed
+// and rebuilt on every refresh, so tracking them here forever would leak;
+// they simply pick up the settled color via accentSubscribers instead.
+const tickTargets = new Set<Gtk.Widget>()
+// Last (x, y, radius) passed to applyGlow for each widget — a WeakMap so
+// entries vanish on their own once a widget is destroyed, no manual
+// cleanup needed. Lets the tick loop repaint color only, without re-
+// randomizing the focal point the way a full reposition call would.
+const lastGeometry = new WeakMap<Gtk.Widget, { x: number; y: number; radius: number }>()
+// One CssProvider reused per widget (instead of piling on a new one every
+// tick) — GTK has to re-cascade every provider on a widget on each change,
+// so leaving old ones attached made a 500ms sweep add ~30 stacked
+// providers per widget and visibly stutter.
+const providers = new WeakMap<Gtk.Widget, Gtk.CssProvider>()
+
 // GJS doesn't keep a GObject alive just because a signal is connected to
 // it — with nothing else referencing the FileMonitor it was liable to be
 // garbage-collected shortly after creation, silently killing the watch.
 let monitor: ReturnType<typeof watchAccentColor> | undefined
 
-export function subscribeAccentColor(cb: () => void) {
+/** Starts (or redirects, if one is already running) a sweep to `to`. */
+function beginTransition(to: Rgb) {
+  animFrom = currentAccent()
+  animTo = to
+  animStartMs = GLib.get_monotonic_time() / 1000
+  if (animSourceId) GLib.source_remove(animSourceId)
+  animSourceId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, TICK_MS, () => {
+    for (const widget of tickTargets) {
+      const g = lastGeometry.get(widget)
+      if (g) applyGlow(widget, g.x, g.y, g.radius)
+    }
+    if (GLib.get_monotonic_time() / 1000 - animStartMs >= TRANSITION_MS) {
+      stableAccent = animTo
+      animFrom = null
+      animTo = null
+      animSourceId = 0
+      // Runs once, now that the color has fully settled: repositions each
+      // standalone panel/script button to a new random focal point (the
+      // pre-existing "wallpaper change relights the room" behavior) and
+      // lets clipboard/notifications rebuild with the final color.
+      accentSubscribers.forEach((fn) => fn())
+      return GLib.SOURCE_REMOVE
+    }
+    return GLib.SOURCE_CONTINUE
+  })
+}
+
+/**
+ * Registers `cb` to run once whenever the wallpaper's accent color changes
+ * and its transition settles. Pass `widget` for anything built once at
+ * startup that should also smoothly repaint (at its current focal point)
+ * on every tick of the sweep, not just at the end — every standalone panel
+ * and script button does this; clipboard/notification rows, rebuilt fresh
+ * on each refresh, omit it and just pick up the settled color.
+ */
+export function subscribeAccentColor(cb: () => void, widget?: Gtk.Widget) {
   accentSubscribers.add(cb)
+  if (widget) tickTargets.add(widget)
   if (!monitor) {
-    monitor = watchAccentColor(() => accentSubscribers.forEach((fn) => fn()))
+    monitor = watchAccentColor(() => {
+      const next = readAccentColor()
+      if (next) beginTransition(next)
+    })
   }
 }
 
@@ -84,29 +161,36 @@ export function applyGlow(widget: Gtk.Widget, x: number, y: number, radius: numb
     bandStops.push(stop)
   }
   const [s2, s3, s4, s5] = bandStops
-  const fill = tintedEdge(FILL_TINT_WEIGHT).join(",")
-  const border = tintedEdge(BORDER_TINT_WEIGHT).join(",")
+  const accent = currentAccent()
+  const core = (accent ? matchHue(CORE_BASE, accent) : CORE_BASE).join(",")
+  const mid = (accent ? matchHue(MID_BASE, accent) : MID_BASE).join(",")
+  const edge = (accent ? matchHue(EDGE_BASE, accent) : EDGE_BASE).join(",")
 
   const css = `* {
-    background-color: rgba(${fill}, 0.1);
-    border-color: rgba(${border}, 0.75);
+    background-color: rgba(${edge}, 0.1);
+    border-color: rgba(${edge}, 0.75);
     background-repeat: repeat, no-repeat;
     background-image: ${FROST_TEXTURE}, radial-gradient(
       circle ${Math.round(s5)}px at ${x}px ${y}px,
-      rgba(${CORE}, 0.3) 0px,
-      rgba(${CORE}, 0.24) ${Math.round(CORE_SIZE)}px,
-      rgba(${MID}, 0.2) ${Math.round(s2)}px,
-      rgba(${MID}, 0.11) ${Math.round(s3)}px,
-      rgba(${fill}, 0.1) ${Math.round(s4)}px,
-      rgba(${fill}, 0.1) ${Math.round(s5)}px
+      rgba(${core}, 0.3) 0px,
+      rgba(${core}, 0.24) ${Math.round(CORE_SIZE)}px,
+      rgba(${mid}, 0.2) ${Math.round(s2)}px,
+      rgba(${mid}, 0.11) ${Math.round(s3)}px,
+      rgba(${edge}, 0.1) ${Math.round(s4)}px,
+      rgba(${edge}, 0.1) ${Math.round(s5)}px
     );
   }`
-  const provider = new Gtk.CssProvider()
+  lastGeometry.set(widget, { x, y, radius })
+  let provider = providers.get(widget)
+  if (!provider) {
+    provider = new Gtk.CssProvider()
+    providers.set(widget, provider)
+    // USER priority so this per-instance override always wins over the
+    // shared .panel-card/.clipboard-item/.event-row rule in style.css,
+    // regardless of selector specificity.
+    widget.get_style_context().add_provider(provider, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+  }
   provider.load_from_string(css)
-  // USER priority so this per-instance override always wins over the
-  // shared .panel-card/.clipboard-item/.event-row rule in style.css,
-  // regardless of selector specificity.
-  widget.get_style_context().add_provider(provider, Gtk.STYLE_PROVIDER_PRIORITY_USER)
 }
 
 /** A random point in the top 10%-30% band of `size` — never dead center. */

@@ -6,7 +6,7 @@ import { CCProps } from "gnim"
 import { intrinsicElements } from "gnim/gtk4/jsx-runtime"
 import { execAsync } from "ags/process"
 import { createItemStack } from "./ItemStack"
-import { applyGlow, groupSpan, randomFocal, randomAcross } from "./glow"
+import { applyGlow, groupSpan, randomFocal, randomAcross, subscribeAccentColor } from "./glow"
 
 // Gtk.Picture (unlike Gtk.Image) renders arbitrary file content at its
 // actual allocated size with proper aspect-ratio cropping, so it's
@@ -205,6 +205,10 @@ export function createClipboard({
       stack.sync([])
     }
   }
+
+  // Rebuilds an already-open stack once a wallpaper change's color sweep
+  // settles, rather than waiting for the next time the menu is opened.
+  subscribeAccentColor(refresh)
 
   return { refresh, setVisible: stack.setVisible }
 }

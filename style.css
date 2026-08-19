@@ -39,10 +39,10 @@ window {
    two-stage falloff — a tight, barely-blurred core plus a wider, softer
    tail — rather than one shadow's single blur gradient. */
 .backdrop {
-  background-color: alpha(black, 0.32);
+  background-color: alpha(black, 0.42);
   box-shadow:
-    inset 0 0 8px 32px alpha(black, 0.88),
-    inset 0 0 40px 8px alpha(black, 0.55);
+    inset 0 0 8px 32px alpha(black, 0.94),
+    inset 0 0 40px 8px alpha(black, 0.65);
 }
 
 /* Each floating panel is its own layer-shell surface with compositor blur

@@ -2,7 +2,7 @@ import Gtk from "gi://Gtk?version=4.0"
 import Gdk from "gi://Gdk?version=4.0"
 import { execAsync } from "ags/process"
 import { createItemStack } from "./ItemStack"
-import { applyGlow, groupSpan, randomFocal, randomAcross } from "./glow"
+import { applyGlow, groupSpan, randomFocal, randomAcross, subscribeAccentColor } from "./glow"
 
 type HistoryItem = {
   id: number
@@ -94,6 +94,10 @@ export function createNotifications({ gdkmonitor }: { gdkmonitor: Gdk.Monitor })
       stack.sync([])
     }
   }
+
+  // Rebuilds an already-open stack once a wallpaper change's color sweep
+  // settles, rather than waiting for the next time the menu is opened.
+  subscribeAccentColor(refresh)
 
   return { refresh, setVisible: stack.setVisible }
 }

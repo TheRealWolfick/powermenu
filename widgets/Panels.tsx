@@ -26,7 +26,7 @@ function panelGlow(self: Gtk.Widget, w: number, h: number) {
     applyGlow(self, x, y, radius)
   }
   apply()
-  subscribeAccentColor(apply)
+  subscribeAccentColor(apply, self)
 }
 
 export function BackdropWindow({
@@ -151,7 +151,7 @@ export function ScriptButtonWindows({
         $={(self) => {
           const apply = () => applyGlow(self, scriptFocalX - index * BUTTON_GAP, scriptFocalY, scriptRadius)
           apply()
-          subscribeAccentColor(apply)
+          subscribeAccentColor(apply, self)
         }}
       >
         <image iconName={action.icon} pixelSize={20} />
