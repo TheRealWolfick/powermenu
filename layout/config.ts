@@ -14,7 +14,11 @@ export type Page = {
 }
 
 export type Layout = { version: 1; opacity: number; gap: number; pages: Page[] }
-export type State = { lastPage?: string }
+export type State = {
+  lastPage?: string
+  /** Open tabs of the Files page, as URIs, and which one is in front. */
+  files?: { tabs: string[]; active: number }
+}
 
 const CONFIG_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), "wufufu"])
 const STATE_DIR = GLib.build_filenamev([GLib.get_user_state_dir(), "wufufu"])
@@ -108,16 +112,23 @@ export function saveLayout(layout: Layout) {
   }
 }
 
-export function loadState(): State {
+let state: State | null = null
+
+/** What the menu remembers between runs (not configuration): last page, open tabs. */
+export function getState(): State {
+  if (state) return state
   try {
     const raw = read(STATE_PATH) as State
-    return raw && typeof raw === "object" ? raw : {}
+    state = raw && typeof raw === "object" ? raw : {}
   } catch {
-    return {}
+    state = {}
   }
+  return state
 }
 
-export function saveState(state: State) {
+/** Merges `patch` into the remembered state and writes it out. */
+export function updateState(patch: Partial<State>) {
+  state = { ...getState(), ...patch }
   try {
     write(STATE_DIR, STATE_PATH, state)
   } catch (e) {

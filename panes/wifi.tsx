@@ -1,7 +1,7 @@
 import { Gtk } from "ags/gtk4"
 import { execAsync } from "ags/process"
 import { detached, EmptyState } from "./Pane"
-import { parseWifiList, type AccessPoint } from "./nmcli"
+import { parseWifiList, splitTerse, type AccessPoint } from "./nmcli"
 import type { PaneDef } from "./types"
 
 const MAX_NETWORKS = 20
@@ -114,18 +114,44 @@ export const wifi: PaneDef = {
       render()
     }
 
+    /** Names of saved Wi-Fi profiles; nmcli names a new one after its SSID. */
+    async function savedProfiles(): Promise<Set<string>> {
+      try {
+        const out = await execAsync(["nmcli", "-t", "-f", "TYPE,NAME", "connection", "show"])
+        return new Set(
+          out
+            .split("\n")
+            .map(splitTerse)
+            .filter(([type]) => type === "802-11-wireless")
+            .map(([, name]) => name),
+        )
+      } catch {
+        return new Set()
+      }
+    }
+
     async function connect(ap: AccessPoint, password?: string) {
+      // A secured network that has never been joined needs its password
+      // before anything is sent to NetworkManager: ask first.
+      if (ap.secure && password === undefined && !(await savedProfiles()).has(ap.ssid)) {
+        failed = null
+        asking = ap.ssid
+        return render()
+      }
       busy = ap.ssid
       failed = null
       if (password === undefined) asking = null
       render()
       try {
-        const args = ["nmcli", "device", "wifi", "connect", ap.ssid]
-        // "private yes" saves the new profile for this user only. A
+        // "private yes" saves a new profile for this user only. A
         // system-wide profile needs polkit authorisation, and with no
         // polkit agent in the session that fails with "Insufficient
-        // privileges"; a private one needs no authorisation at all.
-        if (password) args.push("password", password, "private", "yes")
+        // privileges"; a private one needs no authorisation at all. It
+        // has to be on every attempt, password or not — an open network
+        // creates a profile too. Existing profiles are unaffected.
+        const args = ["nmcli", "device", "wifi", "connect", ap.ssid]
+        if (password) args.push("password", password)
+        args.push("private", "yes")
         await execAsync(args)
         asking = null
       } catch (e) {

@@ -1,7 +1,8 @@
 import { Astal, Gtk, Gdk } from "ags/gtk4"
 import app from "ags/gtk4/app"
 import { exec } from "ags/process"
-import { defaultHomeTree, loadLayout, loadState, saveLayout, saveState, type Layout, type Page } from "../layout/config"
+import { defaultHomeTree, getState, loadLayout, saveLayout, updateState, type Layout, type Page } from "../layout/config"
+import { buildFilesPage } from "../files/FilesPage"
 import { buildPage, type BuiltPage, type Zone } from "../layout/Deck"
 import { remove } from "../layout/tree"
 import { createShelf, createToolbar, PAGE_ICONS } from "../edit/EditBar"
@@ -28,7 +29,6 @@ const SHELF_HEIGHT = 210
  */
 export function createShell() {
   let layout: Layout = loadLayout()
-  const state = loadState()
   setOpacity(layout.opacity)
 
   let win: Astal.Window
@@ -43,7 +43,7 @@ export function createShell() {
   /** The layout as it was when configure mode opened, for Cancel. */
   let snapshot = ""
   let pages: BuiltPage[] = []
-  let currentId = state.lastPage ?? ""
+  let currentId = getState().lastPage ?? ""
   const railButtons = new Map<string, { button: Gtk.Button; label: Gtk.Label; image: Gtk.Image }>()
 
   const current = () => pages.find((p) => p.page.id === currentId) ?? pages[0]
@@ -91,7 +91,8 @@ export function createShell() {
     refreshEditUi()
   }
 
-  const make = (page: Page) => buildPage(page, { close: hide }, pageChanged)
+  const make = (page: Page) =>
+    (page.kind === "files" ? buildFilesPage : buildPage)(page, { close: hide }, pageChanged)
 
   /** Index of the pane holding keyboard focus on the current page, or -1. */
   function focusedPane(): number {
@@ -113,6 +114,7 @@ export function createShell() {
   /** Where focus lands when a page opens: a pane that accepts typing, else the first. */
   function focusDefault() {
     if (editing) return
+    if (current().focus) return current().focus!()
     const list = current().panes()
     const typed = list.findIndex((p) => p.inst.type)
     focusPane(typed >= 0 ? typed : 0)
@@ -126,7 +128,7 @@ export function createShell() {
       if (win.visible) previous?.hide()
       currentId = id
       // Remembered across close/reopen and across restarts.
-      saveState({ ...state, lastPage: id })
+      updateState({ lastPage: id })
     }
     if (win.visible) next.show()
     stack.visibleChildName = id
@@ -372,6 +374,7 @@ export function createShell() {
       // and only then the menu itself.
       if (editing) leaveEdit(false)
       else if (power.disarm()) void 0
+      else if (current().escape?.()) void 0
       else if (
         !current()
           .panes()
@@ -393,6 +396,10 @@ export function createShell() {
     }
     // While configuring, the remaining keys belong to the edit controls.
     if (editing) return false
+    // Pages with their own shortcuts (Files) get the key next.
+    if (current().key?.(keyval, mods)) return true
+    // A page without panes keeps GTK's ordinary Tab traversal.
+    if (isTab && current().panes().length === 0) return false
 
     if (isTab) {
       const i = focusedPane()
@@ -408,7 +415,7 @@ export function createShell() {
     // field has focus are handed to the first pane that takes text.
     if (!ctrl && !alt && !superKey) {
       const focus = win.get_focus()
-      const inText = focus instanceof Gtk.Text || focus instanceof Gtk.Entry
+      const inText = focus instanceof Gtk.Text || focus instanceof Gtk.Entry || focus instanceof Gtk.TextView
       const code = Gdk.keyval_to_unicode(keyval)
       if (!inText && code > 32 && code !== 127) return type(String.fromCodePoint(code))
     }
@@ -417,6 +424,7 @@ export function createShell() {
 
   /** Sends text to the first pane on the page that takes it. */
   function type(text: string): boolean {
+    if (current().type) return current().type!(text)
     const target = current()
       .panes()
       .find((p) => p.inst.type)
@@ -532,7 +540,8 @@ export function createShell() {
     /**
      * Scripted stand-ins for pointer and keyboard input, for testing
      * without a seat: type <text> | add <widget> | drop <payload> <pane>
-     * <zone> | drag <boundary> <px> | newpage | rmpage | mvpage <delta>.
+     * <zone> | drag <boundary> <px> | newpage | rmpage | mvpage <delta>;
+     * anything else goes to the current page (Files: go, select, …).
      */
     debug(argv: string[]): string {
       const [op, a, b, c] = argv
@@ -557,7 +566,7 @@ export function createShell() {
           movePage(Number(a))
           break
         default:
-          return "unknown debug op"
+          return p.debug?.(argv) ?? "unknown debug op"
       }
       return p
         .panes()

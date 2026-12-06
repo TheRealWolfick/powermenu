@@ -49,6 +49,16 @@ export type BuiltPage = {
   /** Number of panes smaller than their recommended minimum. */
   warnings(): number
   widgets(): string[]
+  /** For pages that are not made of panes: where focus goes when the page opens. */
+  focus?(): void
+  /** Receives text typed while no text field has focus; true if taken. */
+  type?(text: string): boolean
+  /** Handles Esc before the menu closes; true if consumed. */
+  escape?(): boolean
+  /** Page-specific shortcuts; true if the key was handled. */
+  key?(keyval: number, mods: number): boolean
+  /** Page-specific scripted input, for testing (see Shell.debug). */
+  debug?(argv: string[]): string
 }
 
 const BAR_LENGTH = 80

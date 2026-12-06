@@ -16,18 +16,25 @@ Design canvas: https://claude.ai/artifact/7k7qzHuVgv41QNX97VieB7
 
 ## Status
 
-- Phases 1–4 are built (branch `redesign`).
-- Verified by scripted requests and screenshots: rendering, page switching and persistence, type-to-search, and every configure-mode operation (add, move, swap, resize, minimum-size warnings, add / reorder / remove page, cancel, save).
-- Not verified by hand, because the dev session has no way to synthesise input: real pointer drag-and-drop and resize drags, keyboard shortcuts, Wi-Fi connect / toggle, power actions.
+- All six phases are built (branch `redesign`).
+- Verified by scripted requests and screenshots: rendering of every pane, page switching and persistence, type-to-search, and every configure-mode operation (add, move, swap, resize, minimum-size warnings, add / reorder / remove page, cancel, save).
+- Verified against NetworkManager: joining a new Wi-Fi network passes authorisation (tested with a deliberately wrong password, which fails on the password, not on privileges).
+- Not verified by hand, because the dev session has no way to synthesise input: real pointer drag-and-drop and resize drags, keyboard shortcuts, power actions, and the Files page's file operations (open, rename, trash).
 - Differences from the plan as written:
   - Pages are reordered with up / down buttons on the shelf, not by dragging rail icons.
   - Column widths are shown on each pane's edit face rather than as labels above the band.
   - Clicking a shelf card adds the pane (splitting the largest one); this also serves as the fallback if drag-and-drop misbehaves on the layer surface.
-  - New Wi-Fi networks are saved as private to the user (`private yes`): without a polkit agent in the session, system-wide profiles are refused.
-  - The Wi-Fi password is still passed to `nmcli` as an argument.
+  - New Wi-Fi networks are saved as private to the user (`private yes`): without a polkit agent in the session, system-wide profiles are refused. The password is still passed to `nmcli` as an argument.
   - Notifications show no time: mako's history does not record one.
+  - Quick toggles has do-not-disturb and keep-awake; there is no night light because no tool for it is installed. Do-not-disturb needs the `[mode=do-not-disturb]` block added to mako's config.
+  - "Screenshot & record" is screenshot only: no screen recorder is installed.
+  - Updates reads `pacman -Qu` (official repos, as of the last list refresh); AUR packages are not counted.
+  - Weather fetches nothing until `~/.config/wufufu/weather.json` names a location.
+  - Bluetooth lists paired devices only; pairing new ones is not done from the menu.
+  - Files: the preview is always visible (no Space toggle), and "open with" lists up to three other handlers instead of a chooser dialog.
+  - GTK font hinting is turned off for the app: with it on, the handwriting font loses the top stroke of capitals.
   - The lamp and named colours live in one display-wide stylesheet (`theme/theme.ts`); `shell/Rail.tsx` and `shell/keys.ts` were not split out of `shell/Shell.tsx`.
-- Development: `WUFUFU_INSTANCE=wufufu-dev ags run .` runs a copy beside the real one (it shares `layout.json`); `bun test` runs the unit tests; `tsc --noEmit --skipLibCheck` typechecks (after `ags types -d . -u`). `ags request -i <instance> -- debug <op>` scripts input: see `Shell.debug`.
+- Development: `WUFUFU_INSTANCE=wufufu-dev ags run .` runs a copy beside the real one (it shares `layout.json` and `state.json`); `bun test` runs the unit tests; `tsc --noEmit --skipLibCheck` typechecks (after `ags types -d . -u`). `ags request -i <instance> -- debug <op>` scripts input: see `Shell.debug`.
 
 ## Target structure
 
