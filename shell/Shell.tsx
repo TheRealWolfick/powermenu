@@ -26,6 +26,7 @@ const { TOP, BOTTOM, LEFT, RIGHT } = Astal.WindowAnchor
 const MARGIN = 40
 const RAIL_WIDTH = 56
 const SHELF_HEIGHT = 210
+const PAGE_TRANSITION_MS = 240
 
 /**
  * The whole menu is one layer-shell surface: backdrop, the tiled band,
@@ -94,9 +95,14 @@ export function createShell() {
       // Always plain: it is a tool, and its small text has to stay readable
       // whatever background the page underneath is using.
       { name: "shelf", x: 0, y: -Math.round(bandSize.h / 2), surface: "matte", texture: "none" },
-      ...current()
-        .lampTargets()
-        .map((t) => ({ ...t, x: t.x + offset, surface, texture })),
+      // Every page, not just the one showing: during a page transition both
+      // are on screen, and a page whose panes had just lost their background
+      // rule would visibly change mid-slide.
+      ...pages.flatMap((p) => {
+        const s = pageSurface(layout, p.page)
+        const t = pageTexture(layout, p.page)
+        return p.lampTargets().map((target) => ({ ...target, x: target.x + offset, surface: s, texture: t }))
+      }),
     ])
   }
 
@@ -154,15 +160,35 @@ export function createShell() {
   function setPage(id: string) {
     const next = pages.find((p) => p.page.id === id)
     if (!next) return false
+    const from = pages.findIndex((p) => p.page.id === currentId)
+    const to = pages.indexOf(next)
+    const switching = id !== currentId && win.visible
     if (id !== currentId) {
-      const previous = pages.find((p) => p.page.id === currentId)
-      if (win.visible) previous?.hide()
+      if (win.visible) pages[from]?.hide()
       currentId = id
       // Remembered across close/reopen and across restarts.
       updateState({ lastPage: id })
     }
-    if (win.visible) next.show()
-    stack.visibleChildName = id
+    if (switching) {
+      // Slide the way the rail reads: a page lower in the rail comes up
+      // from below. (A slide rather than a cross-fade: fading drops the
+      // panes' opacity mid-way, which lets the wallpaper flash through and
+      // makes the compositor's blur cut in and out.)
+      stack.set_visible_child_full(
+        id,
+        to > from ? Gtk.StackTransitionType.SLIDE_UP : Gtk.StackTransitionType.SLIDE_DOWN,
+      )
+      // The page's panes refresh themselves when shown — reloading the app
+      // list, re-reading the clipboard, rebuilding rows. Doing that while
+      // the slide is running makes it stutter, so it waits until the page
+      // has arrived. If the user has moved on by then, skip it.
+      setTimeout(() => {
+        if (currentId === id && win.visible) next.show()
+      }, PAGE_TRANSITION_MS + 20)
+    } else {
+      if (win.visible) next.show()
+      stack.set_visible_child_full(id, Gtk.StackTransitionType.NONE)
+    }
     for (const [pageId, { button }] of railButtons) {
       if (pageId === id) button.add_css_class("active")
       else button.remove_css_class("active")
@@ -540,8 +566,9 @@ export function createShell() {
           />
           <stack
             hexpand
-            transitionType={Gtk.StackTransitionType.CROSSFADE}
-            transitionDuration={120}
+            transitionDuration={PAGE_TRANSITION_MS}
+            // Pages slide inside the band, never over the rail or beyond it.
+            overflow={Gtk.Overflow.HIDDEN}
             $={(self) => (stack = self)}
           />
         </box>

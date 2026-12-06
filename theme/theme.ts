@@ -60,6 +60,7 @@ const PANE_BASE: Rgb = [19, 16, 25]
 const EDGE_BASE: Rgb = [11, 9, 16]
 
 let provider: Gtk.CssProvider | null = null
+let loaded = ""
 let opacity = 0.88
 let targets: LampTarget[] = []
 let focal = { x: 600, y: 90, radius: 1400 }
@@ -112,6 +113,10 @@ ${lamp}`
       render()
     })
   }
+  // Reloading a display-wide stylesheet restyles every widget; skip it when
+  // nothing changed (most page switches), so it can't hitch an animation.
+  if (css === loaded) return
+  loaded = css
   provider.load_from_string(css)
 }
 
