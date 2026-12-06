@@ -32,7 +32,7 @@ const TEXT_TYPES = /^(text\/|application\/(json|javascript|xml|x-shellscript|tom
 
 type Tab = { uri: string; back: string[]; forward: string[] }
 type Place = { label: string; icon: string; uri: string; favorite?: boolean }
-export type SortKey = "name" | "size" | "modified" | "created"
+export type SortKey = "name" | "size" | "modified"
 type Sort = { key: SortKey; descending: boolean }
 
 const homeUri = () => Gio.File.new_for_path(GLib.get_home_dir()).get_uri()
@@ -49,10 +49,9 @@ function formatSize(bytes: number): string {
   return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`
 }
 
-/** Seconds since the epoch for the item's modified or created time; 0 if unknown. */
-function timeOf(info: Gio.FileInfo, created: boolean): number {
-  const t = created ? info.get_creation_date_time() : info.get_modification_date_time()
-  return t ? t.to_unix() : 0
+/** Seconds since the epoch at which the item was last modified; 0 if unknown. */
+function modifiedOf(info: Gio.FileInfo): number {
+  return info.get_modification_date_time()?.to_unix() ?? 0
 }
 
 function formatTime(info: Gio.FileInfo, created = false): string {
@@ -170,7 +169,7 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
   let active = Math.min(Math.max(saved?.active ?? 0, 0), tabs.length - 1)
   const tab = () => tabs[active]
   const sort: Sort = {
-    key: (["name", "size", "modified", "created"] as const).includes(saved?.sort?.key as SortKey)
+    key: (["name", "size", "modified"] as const).includes(saved?.sort?.key as SortKey)
       ? (saved!.sort!.key as SortKey)
       : "name",
     descending: saved?.sort?.descending === true,
@@ -193,8 +192,7 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     const byName = GLib.utf8_collate(x.get_display_name().toLowerCase(), y.get_display_name().toLowerCase())
     let order = 0
     if (sort.key === "size") order = x.get_size() - y.get_size()
-    else if (sort.key === "modified") order = timeOf(x, false) - timeOf(y, false)
-    else if (sort.key === "created") order = timeOf(x, true) - timeOf(y, true)
+    else if (sort.key === "modified") order = modifiedOf(x) - modifiedOf(y)
     if (order === 0) return sort.key === "name" && sort.descending ? -byName : byName
     return sort.descending ? -order : order
   })
@@ -222,7 +220,7 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
   let favoriteToggle: Gtk.Button
   const placeButtons = new Map<string, Gtk.Button>()
   const sortButtons = new Map<SortKey, Gtk.Button>()
-  const SORT_LABELS: Record<SortKey, string> = { name: "NAME", size: "SIZE", modified: "MODIFIED", created: "CREATED" }
+  const SORT_LABELS: Record<SortKey, string> = { name: "NAME", size: "SIZE", modified: "MODIFIED" }
 
   // ---- sorting ----
 
@@ -237,7 +235,6 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
 
   /** Sorts by `key`; choosing the current key again reverses the order. */
   function sortBy(key: SortKey) {
-    const dateColumnChanged = (key === "created") !== (sort.key === "created")
     if (key === sort.key) sort.descending = !sort.descending
     else {
       sort.key = key
@@ -245,12 +242,6 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
       sort.descending = key !== "name"
     }
     sorter.changed(Gtk.SorterChange.DIFFERENT)
-    // The date column shows whichever date is being sorted by; rows only
-    // re-read it when they are bound again.
-    if (dateColumnChanged) {
-      listView.set_factory(null)
-      listView.set_factory(factory)
-    }
     paintSort()
     persist()
   }
@@ -696,7 +687,7 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     else icon.set_from_icon_name("text-x-generic-symbolic")
     name.label = info.get_display_name()
     size.label = isDir(info) ? "" : formatSize(info.get_size())
-    time.set_markup(timeMarkup(formatTime(info, sort.key === "created")))
+    time.set_markup(timeMarkup(formatTime(info)))
   })
 
   root = (
@@ -777,7 +768,6 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
           <box class="file-time" spacing={14} hexpand={false}>
             <box hexpand />
             <button class="sort-btn" tooltipText="Sort by date modified" $={(self) => sortButtons.set("modified", self)} onClicked={() => sortBy("modified")} />
-            <button class="sort-btn" tooltipText="Sort by date created" $={(self) => sortButtons.set("created", self)} onClicked={() => sortBy("created")} />
           </box>
         </box>
         <scrolledwindow vexpand hscrollbarPolicy={Gtk.PolicyType.NEVER}>
