@@ -121,7 +121,11 @@ export const wifi: PaneDef = {
       render()
       try {
         const args = ["nmcli", "device", "wifi", "connect", ap.ssid]
-        if (password) args.push("password", password)
+        // "private yes" saves the new profile for this user only. A
+        // system-wide profile needs polkit authorisation, and with no
+        // polkit agent in the session that fails with "Insufficient
+        // privileges"; a private one needs no authorisation at all.
+        if (password) args.push("password", password, "private", "yes")
         await execAsync(args)
         asking = null
       } catch (e) {

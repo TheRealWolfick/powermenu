@@ -10,6 +10,7 @@ app.start({
   instanceName: GLib.getenv("WUFUFU_INSTANCE") ?? "wufufu-powermenu",
   css: style,
   // ags request -i wufufu-powermenu toggle | show | hide | page <id or number>
+  //   | edit [done|cancel] | debug <op> … (see Shell.debug)
   requestHandler(argv, res) {
     if (!shell) return res("not ready")
     switch (argv[0]) {
@@ -24,6 +25,11 @@ app.start({
         return res("ok")
       case "page":
         return res(shell.page(argv[1] ?? "") ? "ok" : `no such page; have: ${shell.pages().join(", ")}`)
+      case "edit":
+        shell.edit(argv[1])
+        return res("ok")
+      case "debug":
+        return res(shell.debug(argv.slice(1)))
       default:
         return res("unknown command")
     }

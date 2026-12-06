@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { computeRects, insert, normalize, panes, remove, setRatios, swap, type Node } from "./tree"
+import { computeHandles, computeRects, dragHandle, freshId, insert, normalize, panes, remove, setRatios, swap, type Node } from "./tree"
 
 const p = (id: string): Node => ({ type: "pane", id, widget: id })
 const tree: Node = {
@@ -78,4 +78,31 @@ test("normalize repairs trees read from disk", () => {
     id: "a",
     widget: "a",
   })
+})
+
+test("handles sit in the gaps and dragging one resizes its two neighbours", () => {
+  const area = { x: 0, y: 0, w: 1020, h: 500 }
+  const handles = computeHandles(tree, area, 10)
+  // two between the three columns, one inside the first column
+  expect(handles.length).toBe(3)
+  const first = handles[0]
+  const before = computeRects(tree, area, 10)
+  expect(first.rect).toEqual({ x: before.get("a")!.w, y: 0, w: 10, h: 500 })
+  expect(handles[2].path).toEqual([0])
+  expect(handles[2].dir).toBe("col")
+
+  const after = computeRects(dragHandle(tree, first, 40), area, 10)
+  expect(after.get("a")!.w).toBe(before.get("a")!.w + 40)
+  expect(after.get("c")!.w).toBe(before.get("c")!.w - 40)
+  expect(after.get("d")!.w).toBe(before.get("d")!.w)
+
+  // clamped so the shrinking neighbour keeps its minimum
+  const clamped = computeRects(dragHandle(tree, first, -5000), area, 10)
+  expect(clamped.get("a")!.w).toBe(80)
+})
+
+test("freshId avoids ids already on the page", () => {
+  expect(freshId(tree, "clock")).toBe("clock")
+  expect(freshId(tree, "a")).toBe("a-2")
+  expect(freshId(null, "a")).toBe("a")
 })

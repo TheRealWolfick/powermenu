@@ -15,36 +15,93 @@ export function panes(node: Node | null | undefined): PaneNode[] {
   return node.type === "pane" ? [node] : node.children.flatMap(panes)
 }
 
-/**
- * Pixel rectangle for every pane. Sizes are whole pixels; the last child
- * of each split absorbs the rounding remainder so the tree always spans
- * `rect` exactly.
- */
-export function computeRects(node: Node, rect: Rect, gap: number, out = new Map<string, Rect>()) {
-  if (node.type === "pane") {
-    out.set(node.id, rect)
-    return out
-  }
+/** Rectangles of a split's direct children; the last absorbs rounding. */
+function childRects(node: SplitNode, rect: Rect, gap: number): Rect[] {
   const n = node.children.length
   const horizontal = node.dir === "row"
   const total = (horizontal ? rect.w : rect.h) - gap * (n - 1)
   const sum = node.ratios.reduce((a, b) => a + b, 0) || 1
   let cursor = horizontal ? rect.x : rect.y
   let used = 0
-  node.children.forEach((child, i) => {
+  return node.children.map((_, i) => {
     const size = i === n - 1 ? total - used : Math.round((total * node.ratios[i]) / sum)
     used += size
-    computeRects(
-      child,
-      horizontal
-        ? { x: cursor, y: rect.y, w: size, h: rect.h }
-        : { x: rect.x, y: cursor, w: rect.w, h: size },
-      gap,
-      out,
-    )
+    const r = horizontal
+      ? { x: cursor, y: rect.y, w: size, h: rect.h }
+      : { x: rect.x, y: cursor, w: rect.w, h: size }
     cursor += size + gap
+    return r
   })
+}
+
+/**
+ * Pixel rectangle for every pane. Sizes are whole pixels, and each split
+ * spans its rectangle exactly.
+ */
+export function computeRects(node: Node, rect: Rect, gap: number, out = new Map<string, Rect>()) {
+  if (node.type === "pane") {
+    out.set(node.id, rect)
+    return out
+  }
+  childRects(node, rect, gap).forEach((r, i) => computeRects(node.children[i], r, gap, out))
   return out
+}
+
+/** The draggable boundary between two neighbouring children of a split. */
+export type Handle = {
+  /** Path (child indices from the root) of the split this boundary belongs to. */
+  path: number[]
+  /** The boundary sits between children `index` and `index + 1`. */
+  index: number
+  dir: "row" | "col"
+  /** The gap itself: `gap` thick, as long as the split is across. */
+  rect: Rect
+  /** Current pixel size of every child along the split's axis. */
+  sizes: number[]
+}
+
+/** Every resize boundary in the tree. */
+export function computeHandles(node: Node, rect: Rect, gap: number, path: number[] = [], out: Handle[] = []) {
+  if (node.type === "pane") return out
+  const rects = childRects(node, rect, gap)
+  const horizontal = node.dir === "row"
+  const sizes = rects.map((r) => (horizontal ? r.w : r.h))
+  for (let i = 0; i < rects.length - 1; i++) {
+    const r = rects[i]
+    out.push({
+      path,
+      index: i,
+      dir: node.dir,
+      rect: horizontal ? { x: r.x + r.w, y: rect.y, w: gap, h: rect.h } : { x: rect.x, y: r.y + r.h, w: rect.w, h: gap },
+      sizes,
+    })
+  }
+  rects.forEach((r, i) => computeHandles(node.children[i], r, gap, [...path, i], out))
+  return out
+}
+
+/**
+ * Moves the boundary after child `index` of the split at `path` by
+ * `delta` px, given the children's sizes when the drag began. Neither
+ * neighbour may shrink below `min` px.
+ */
+export function dragHandle(node: Node, handle: Pick<Handle, "path" | "index" | "sizes">, delta: number, min = 80): Node {
+  const sizes = [...handle.sizes]
+  const a = sizes[handle.index]
+  const b = sizes[handle.index + 1]
+  const d = Math.max(Math.min(delta, b - min), min - a)
+  if (a + b < 2 * min) return node
+  sizes[handle.index] = a + d
+  sizes[handle.index + 1] = b - d
+  return setRatios(node, handle.path, sizes)
+}
+
+/** A pane id not yet used in the tree, derived from the widget's id. */
+export function freshId(node: Node | null | undefined, widget: string): string {
+  const used = new Set(panes(node).map((p) => p.id))
+  let id = widget
+  for (let i = 2; used.has(id); i++) id = `${widget}-${i}`
+  return id
 }
 
 /**

@@ -1,9 +1,11 @@
 import { Astal, Gtk, Gdk } from "ags/gtk4"
 import app from "ags/gtk4/app"
 import { exec } from "ags/process"
-import { loadLayout, loadState, saveState } from "../layout/config"
-import { buildPage, type BuiltPage } from "../layout/Deck"
-import { Key } from "../panes/Pane"
+import { defaultHomeTree, loadLayout, loadState, saveLayout, saveState, type Layout, type Page } from "../layout/config"
+import { buildPage, type BuiltPage, type Zone } from "../layout/Deck"
+import { remove } from "../layout/tree"
+import { createShelf, createToolbar, PAGE_ICONS } from "../edit/EditBar"
+import { detached, Key } from "../panes/Pane"
 import { setBand, setLampTargets, setOpacity } from "../theme/theme"
 import { createPowerButtons } from "./PowerButtons"
 
@@ -12,6 +14,7 @@ const { TOP, BOTTOM, LEFT, RIGHT } = Astal.WindowAnchor
 /** Distance from the screen edge to the band and corner controls: the width of the dark border. */
 const MARGIN = 40
 const RAIL_WIDTH = 56
+const SHELF_HEIGHT = 210
 
 /**
  * The whole menu is one layer-shell surface: backdrop, the tiled band,
@@ -19,50 +22,88 @@ const RAIL_WIDTH = 56
  * per panel and per list row, because Hyprland blurs whole surfaces; the
  * `ignore_alpha` layer rule now limits blur to the opaque panes instead.)
  * One surface means one keyboard focus, so Esc/Tab work from anywhere.
+ *
+ * Configure mode edits `layout` in place and live; Done writes it to
+ * disk, Cancel restores the copy taken on entry.
  */
 export function createShell() {
-  const layout = loadLayout()
+  let layout: Layout = loadLayout()
   const state = loadState()
   setOpacity(layout.opacity)
 
   let win: Astal.Window
   let band: Gtk.Box
+  let rail: Gtk.Box
   let stack: Gtk.Stack
+  let legend: Gtk.Box
+  let configure: Gtk.Button
+  let bandSize = { w: 0, h: 0 }
   let sizedFor = ""
-  const railButtons = new Map<string, Gtk.Button>()
+  let editing = false
+  /** The layout as it was when configure mode opened, for Cancel. */
+  let snapshot = ""
+  let pages: BuiltPage[] = []
+  let currentId = state.lastPage ?? ""
+  const railButtons = new Map<string, { button: Gtk.Button; label: Gtk.Label; image: Gtk.Image }>()
 
-  const hide = () => {
+  const current = () => pages.find((p) => p.page.id === currentId) ?? pages[0]
+  const pageWidth = () => bandSize.w - RAIL_WIDTH - layout.gap
+
+  function hide() {
     if (!win.visible) return
+    if (editing) leaveEdit(false)
     power.disarm()
-    current().panes.forEach((p) => p.inst.onHide?.())
+    current().hide()
     win.visible = false
   }
 
   const power = createPowerButtons(hide)
-  const pages: BuiltPage[] = layout.pages.map((page) => buildPage(page, { close: hide }))
-  let currentId = pages.some((p) => p.page.id === state.lastPage) ? state.lastPage! : pages[0].page.id
-
-  const current = () => pages.find((p) => p.page.id === currentId)!
 
   function updateLamp() {
+    if (!pages.length) return
     const offset = RAIL_WIDTH + layout.gap
     setLampTargets([
       { name: "rail", x: 0, y: 0 },
+      // The shelf sits above the band, so its lamp position is negative.
+      { name: "shelf", x: 0, y: -Math.round(bandSize.h / 2) },
       ...current()
         .lampTargets()
         .map((t) => ({ ...t, x: t.x + offset })),
     ])
   }
 
+  function refreshEditUi() {
+    if (!editing || !pages.length) return
+    const { page } = current()
+    shelf.update({
+      name: page.name,
+      icon: page.icon,
+      removable: !page.builtin,
+      editable: current().editable,
+      placed: current().widgets(),
+    })
+    toolbar.setWarnings(current().warnings())
+  }
+
+  /** Runs after any page relayouts itself. */
+  function pageChanged() {
+    updateLamp()
+    refreshEditUi()
+  }
+
+  const make = (page: Page) => buildPage(page, { close: hide }, pageChanged)
+
   /** Index of the pane holding keyboard focus on the current page, or -1. */
   function focusedPane(): number {
     const focus = win.get_focus()
     if (!focus) return -1
-    return current().panes.findIndex((p) => focus === p.frame || focus.is_ancestor(p.frame))
+    return current()
+      .panes()
+      .findIndex((p) => focus === p.frame || focus.is_ancestor(p.frame))
   }
 
   function focusPane(index: number) {
-    const list = current().panes
+    const list = current().panes()
     if (list.length === 0) return
     const pane = list[((index % list.length) + list.length) % list.length]
     if (pane.inst.focus) pane.inst.focus()
@@ -71,7 +112,8 @@ export function createShell() {
 
   /** Where focus lands when a page opens: a pane that accepts typing, else the first. */
   function focusDefault() {
-    const list = current().panes
+    if (editing) return
+    const list = current().panes()
     const typed = list.findIndex((p) => p.inst.type)
     focusPane(typed >= 0 ? typed : 0)
   }
@@ -80,18 +122,19 @@ export function createShell() {
     const next = pages.find((p) => p.page.id === id)
     if (!next) return false
     if (id !== currentId) {
-      if (win.visible) current().panes.forEach((p) => p.inst.onHide?.())
+      const previous = pages.find((p) => p.page.id === currentId)
+      if (win.visible) previous?.hide()
       currentId = id
       // Remembered across close/reopen and across restarts.
       saveState({ ...state, lastPage: id })
-      if (win.visible) next.panes.forEach((p) => p.inst.onShow?.())
     }
+    if (win.visible) next.show()
     stack.visibleChildName = id
-    for (const [pageId, button] of railButtons) {
+    for (const [pageId, { button }] of railButtons) {
       if (pageId === id) button.add_css_class("active")
       else button.remove_css_class("active")
     }
-    updateLamp()
+    pageChanged()
     if (win.visible) focusDefault()
     return true
   }
@@ -100,6 +143,183 @@ export function createShell() {
     const i = pages.findIndex((p) => p.page.id === currentId)
     setPage(pages[(i + delta + pages.length) % pages.length].page.id)
   }
+
+  function rebuildRail() {
+    let child: Gtk.Widget | null
+    while ((child = rail.get_first_child())) rail.remove(child)
+    railButtons.clear()
+    detached(() => {
+      for (const { page } of pages) {
+        let label!: Gtk.Label
+        let image!: Gtk.Image
+        const button = (
+          <button class="rail-btn" tooltipText={page.name} onClicked={() => setPage(page.id)}>
+            <box orientation={Gtk.Orientation.VERTICAL} spacing={3}>
+              <image iconName={page.icon} pixelSize={20} $={(self) => (image = self)} />
+              <label class="rail-label" label={page.name} ellipsize={3} maxWidthChars={7} $={(self) => (label = self)} />
+            </box>
+          </button>
+        ) as Gtk.Button
+        if (page.id === currentId) button.add_css_class("active")
+        railButtons.set(page.id, { button, label, image })
+        rail.append(button)
+      }
+      rail.append(
+        editing
+          ? ((
+              <button class="rail-btn add" tooltipText="Add a page" onClicked={addPage}>
+                <image iconName="list-add-symbolic" pixelSize={18} />
+              </button>
+            ) as Gtk.Widget)
+          : ((<label class="key" label="^Tab" halign={Gtk.Align.CENTER} visible={pages.length > 1} />) as Gtk.Widget),
+      )
+    })
+  }
+
+  function layoutPages() {
+    if (bandSize.w <= 0) return
+    band.spacing = layout.gap
+    for (const p of pages) p.layout(pageWidth(), bandSize.h, layout.gap)
+  }
+
+  /** (Re)creates every page from `layout`: at startup and after Cancel. */
+  function buildPages() {
+    for (const p of pages) {
+      p.hide()
+      stack.remove(p.widget)
+    }
+    pages = layout.pages.map(make)
+    for (const p of pages) stack.add_named(p.widget, p.page.id)
+    if (!pages.some((p) => p.page.id === currentId)) currentId = pages[0].page.id
+    layoutPages()
+    rebuildRail()
+    setPage(currentId)
+  }
+
+  // ---- configure mode ----
+
+  function enterEdit() {
+    if (editing) return
+    if (!win.visible) show()
+    snapshot = JSON.stringify(layout)
+    editing = true
+    toolbar.load(layout.opacity, layout.gap)
+    applyEditMode()
+  }
+
+  function leaveEdit(save: boolean) {
+    if (!editing) return
+    editing = false
+    if (save) saveLayout(layout)
+    else {
+      layout = JSON.parse(snapshot) as Layout
+      setOpacity(layout.opacity)
+      buildPages()
+    }
+    applyEditMode()
+    if (win.visible) focusDefault()
+  }
+
+  /** Shows or hides everything that only exists while configuring. */
+  function applyEditMode() {
+    shelf.widget.visible = editing
+    toolbar.widget.visible = editing
+    legend.visible = !editing
+    configure.visible = !editing
+    power.widget.sensitive = !editing
+    if (editing) win.add_css_class("editing")
+    else win.remove_css_class("editing")
+    for (const p of pages) p.setEditing(editing)
+    rebuildRail()
+    refreshEditUi()
+  }
+
+  function addPage() {
+    const taken = new Set(layout.pages.map((p) => p.name))
+    let n = layout.pages.length + 1
+    while (taken.has(`Page ${n}`)) n++
+    const page: Page = {
+      id: `page-${Date.now().toString(36)}`,
+      name: `Page ${n}`,
+      icon: PAGE_ICONS.find((i) => !layout.pages.some((p) => p.icon === i)) ?? PAGE_ICONS[0],
+      kind: "widgets",
+    }
+    layout.pages.push(page)
+    const built = make(page)
+    built.setEditing(editing)
+    pages.push(built)
+    stack.add_named(built.widget, page.id)
+    built.layout(pageWidth(), bandSize.h, layout.gap)
+    rebuildRail()
+    setPage(page.id)
+  }
+
+  function removePage() {
+    const target = current()
+    if (target.page.builtin || pages.length <= 1) return
+    const i = pages.indexOf(target)
+    target.hide()
+    pages.splice(i, 1)
+    layout.pages.splice(layout.pages.indexOf(target.page), 1)
+    currentId = pages[Math.min(i, pages.length - 1)].page.id
+    stack.remove(target.widget)
+    rebuildRail()
+    setPage(currentId)
+  }
+
+  function movePage(delta: number) {
+    const i = pages.indexOf(current())
+    const j = i + delta
+    if (j < 0 || j >= pages.length) return
+    ;[pages[i], pages[j]] = [pages[j], pages[i]]
+    layout.pages = pages.map((p) => p.page)
+    rebuildRail()
+  }
+
+  const shelf = createShelf({
+    addWidget: (widget) => current().addWidget(widget),
+    removePane(id) {
+      const { page } = current()
+      if (page.tree) current().setTree(remove(page.tree, id) ?? undefined)
+    },
+    renamePage(name) {
+      const { page } = current()
+      page.name = name
+      const entry = railButtons.get(page.id)
+      if (entry) {
+        entry.label.label = name
+        entry.button.tooltipText = name
+      }
+    },
+    setIcon(icon) {
+      const { page } = current()
+      page.icon = icon
+      railButtons.get(page.id)?.image.set_from_icon_name(icon)
+      refreshEditUi()
+    },
+    movePage,
+    removePage,
+  })
+
+  const toolbar = createToolbar({
+    done: () => leaveEdit(true),
+    cancel: () => leaveEdit(false),
+    reset() {
+      const p = current()
+      if (p.editable) p.setTree(p.page.id === "home" ? defaultHomeTree() : undefined)
+    },
+    setOpacity(value) {
+      layout.opacity = value
+      setOpacity(value)
+    },
+    setGap(value) {
+      if (value === layout.gap) return
+      layout.gap = value
+      layoutPages()
+    },
+  })
+
+  // ---- showing ----
 
   function focusedMonitor(): Gdk.Monitor {
     const monitors = app.get_monitors()
@@ -120,12 +340,11 @@ export function createShell() {
     const key = `${geo.width}x${geo.height}`
     if (key === sizedFor) return
     sizedFor = key
-    const bandW = geo.width - 2 * MARGIN
-    const bandH = Math.round(geo.height / 2)
-    band.set_size_request(bandW, bandH)
-    for (const p of pages) p.layout(bandW - RAIL_WIDTH - layout.gap, bandH, layout.gap)
-    setBand(bandW, bandH)
-    updateLamp()
+    bandSize = { w: geo.width - 2 * MARGIN, h: Math.round(geo.height / 2) }
+    band.set_size_request(bandSize.w, bandSize.h)
+    shelf.widget.set_size_request(bandSize.w, Math.min(SHELF_HEIGHT, Math.round(geo.height / 4) - MARGIN - 20))
+    setBand(bandSize.w, bandSize.h)
+    layoutPages()
   }
 
   function show() {
@@ -133,7 +352,7 @@ export function createShell() {
     const monitor = focusedMonitor()
     win.gdkmonitor = monitor
     fit(monitor)
-    current().panes.forEach((p) => p.inst.onShow?.())
+    current().show()
     win.visible = true
     focusDefault()
   }
@@ -144,35 +363,44 @@ export function createShell() {
     const shift = (mods & Gdk.ModifierType.SHIFT_MASK) !== 0
     const superKey = (mods & Gdk.ModifierType.SUPER_MASK) !== 0
     const activates = keyval === Gdk.KEY_Return || keyval === Gdk.KEY_KP_Enter || keyval === Gdk.KEY_space
+    const isTab = keyval === Gdk.KEY_Tab || keyval === Gdk.KEY_ISO_Left_Tab
+    const digit = keyval >= Gdk.KEY_1 && keyval <= Gdk.KEY_9 ? keyval - Gdk.KEY_1 : -1
 
     if (keyval === Gdk.KEY_Escape) {
-      // Esc backs out one step at a time: pending power confirmation,
-      // then whatever a pane wants cleared (the search query), then close.
-      if (power.disarm()) return true
-      if (current().panes.some((p) => p.inst.escape?.())) return true
-      hide()
+      // Esc backs out one step at a time: configure mode, a pending power
+      // confirmation, whatever a pane wants cleared (the search query),
+      // and only then the menu itself.
+      if (editing) leaveEdit(false)
+      else if (power.disarm()) void 0
+      else if (
+        !current()
+          .panes()
+          .some((p) => p.inst.escape?.())
+      )
+        hide()
       return true
     }
     // Any other key cancels a pending power confirmation.
     if (!activates) power.disarm()
 
-    const isTab = keyval === Gdk.KEY_Tab || keyval === Gdk.KEY_ISO_Left_Tab
     if (isTab && ctrl) {
       stepPage(shift ? -1 : 1)
       return true
     }
+    if (digit >= 0 && ctrl) {
+      if (digit < pages.length) setPage(pages[digit].page.id)
+      return true
+    }
+    // While configuring, the remaining keys belong to the edit controls.
+    if (editing) return false
+
     if (isTab) {
       const i = focusedPane()
       focusPane(i < 0 ? 0 : i + (shift ? -1 : 1))
       return true
     }
-    const digit = keyval >= Gdk.KEY_1 && keyval <= Gdk.KEY_9 ? keyval - Gdk.KEY_1 : -1
-    if (digit >= 0 && ctrl) {
-      if (digit < pages.length) setPage(pages[digit].page.id)
-      return true
-    }
     if (digit >= 0 && alt) {
-      if (digit < current().panes.length) focusPane(digit)
+      if (digit < current().panes().length) focusPane(digit)
       return true
     }
 
@@ -182,15 +410,18 @@ export function createShell() {
       const focus = win.get_focus()
       const inText = focus instanceof Gtk.Text || focus instanceof Gtk.Entry
       const code = Gdk.keyval_to_unicode(keyval)
-      if (!inText && code > 32 && code !== 127) {
-        const target = current().panes.find((p) => p.inst.type)
-        if (target) {
-          target.inst.type!(String.fromCodePoint(code))
-          return true
-        }
-      }
+      if (!inText && code > 32 && code !== 127) return type(String.fromCodePoint(code))
     }
     return false
+  }
+
+  /** Sends text to the first pane on the page that takes it. */
+  function type(text: string): boolean {
+    const target = current()
+      .panes()
+      .find((p) => p.inst.type)
+    target?.inst.type!(text)
+    return !!target
   }
 
   win = (
@@ -210,7 +441,15 @@ export function createShell() {
       <Gtk.EventControllerKey propagationPhase={Gtk.PropagationPhase.CAPTURE} onKeyPressed={onKey} />
       <overlay>
         <box class="backdrop" hexpand vexpand>
-          <Gtk.GestureClick onPressed={hide} />
+          <Gtk.GestureClick
+            onPressed={() => {
+              // A stray click must not throw away layout edits.
+              if (!editing) hide()
+            }}
+          />
+        </box>
+        <box $type="overlay" halign={Gtk.Align.CENTER} valign={Gtk.Align.START} marginTop={MARGIN + 14}>
+          {shelf.widget}
         </box>
         <box
           $type="overlay"
@@ -220,49 +459,49 @@ export function createShell() {
           spacing={layout.gap}
           $={(self) => (band = self)}
         >
-          <box name="rail" class="pane rail" orientation={Gtk.Orientation.VERTICAL} spacing={6} widthRequest={RAIL_WIDTH}>
-            {pages.map(({ page }) => (
-              <button
-                class="rail-btn"
-                tooltipText={page.name}
-                $={(self) => railButtons.set(page.id, self)}
-                onClicked={() => setPage(page.id)}
-              >
-                <box orientation={Gtk.Orientation.VERTICAL} spacing={3}>
-                  <image iconName={page.icon} pixelSize={20} />
-                  <label class="rail-label" label={page.name} ellipsize={3} maxWidthChars={7} />
-                </box>
-              </button>
-            ))}
-            <label class="key" label="^Tab" halign={Gtk.Align.CENTER} visible={pages.length > 1} />
-          </box>
+          <box
+            name="rail"
+            class="pane rail"
+            orientation={Gtk.Orientation.VERTICAL}
+            spacing={6}
+            widthRequest={RAIL_WIDTH}
+            $={(self) => (rail = self)}
+          />
           <stack
             hexpand
             transitionType={Gtk.StackTransitionType.CROSSFADE}
             transitionDuration={120}
-            $={(self) => {
-              stack = self
-              for (const p of pages) self.add_named(p.widget, p.page.id)
-            }}
+            $={(self) => (stack = self)}
           />
         </box>
         <box
           $type="overlay"
-          class="legend"
-          spacing={8}
+          spacing={12}
           halign={Gtk.Align.START}
           valign={Gtk.Align.END}
-          marginStart={MARGIN + 4}
-          marginBottom={MARGIN + 22}
+          marginStart={MARGIN}
+          marginBottom={MARGIN}
         >
-          <Key label="Esc" />
-          <label label="close" />
-          <Key label="Tab" />
-          <label label="next pane" />
-          <Key label="Ctrl+Tab" />
-          <label label="next page" />
-          <Key label="Alt+1…9" />
-          <label label="jump to pane" />
+          <button
+            class="configure-btn"
+            tooltipText="Configure layout"
+            valign={Gtk.Align.CENTER}
+            $={(self) => (configure = self)}
+            onClicked={enterEdit}
+          >
+            <image iconName="emblem-system-symbolic" pixelSize={20} />
+          </button>
+          <box class="legend" spacing={8} valign={Gtk.Align.CENTER} $={(self) => (legend = self)}>
+            <Key label="Esc" />
+            <label label="close" />
+            <Key label="Tab" />
+            <label label="next pane" />
+            <Key label="Ctrl+Tab" />
+            <label label="next page" />
+            <Key label="Alt+1…9" />
+            <label label="jump to pane" />
+          </box>
+          {toolbar.widget}
         </box>
         <box $type="overlay" halign={Gtk.Align.END} valign={Gtk.Align.END} marginEnd={MARGIN} marginBottom={MARGIN}>
           {power.widget}
@@ -271,7 +510,7 @@ export function createShell() {
     </window>
   ) as Astal.Window
 
-  setPage(currentId)
+  buildPages()
 
   return {
     show,
@@ -284,5 +523,46 @@ export function createShell() {
       return setPage(byIndex ?? arg)
     },
     pages: () => pages.map((p) => p.page.id),
+    /** Opens configure mode, or with "done" / "cancel" leaves it. */
+    edit(arg?: string) {
+      if (arg === "done") leaveEdit(true)
+      else if (arg === "cancel") leaveEdit(false)
+      else enterEdit()
+    },
+    /**
+     * Scripted stand-ins for pointer and keyboard input, for testing
+     * without a seat: type <text> | add <widget> | drop <payload> <pane>
+     * <zone> | drag <boundary> <px> | newpage | rmpage | mvpage <delta>.
+     */
+    debug(argv: string[]): string {
+      const [op, a, b, c] = argv
+      const p = current()
+      switch (op) {
+        case "type":
+          return String(type(argv.slice(1).join(" ")))
+        case "add":
+          p.addWidget(a)
+          break
+        case "drop":
+          return String(p.drop(a, b === "-" ? null : b, (c ?? "center") as Zone))
+        case "drag":
+          return String(p.dragBoundary(Number(a), Number(b)))
+        case "newpage":
+          addPage()
+          break
+        case "rmpage":
+          removePage()
+          break
+        case "mvpage":
+          movePage(Number(a))
+          break
+        default:
+          return "unknown debug op"
+      }
+      return p
+        .panes()
+        .map((x) => x.node.id)
+        .join(" ")
+    },
   }
 }
