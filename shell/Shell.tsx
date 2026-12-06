@@ -1,6 +1,7 @@
 import { Astal, Gtk, Gdk } from "ags/gtk4"
 import app from "ags/gtk4/app"
 import { exec } from "ags/process"
+import cairo from "cairo"
 import {
   defaultHomeTree,
   getState,
@@ -49,6 +50,8 @@ export function createShell() {
   let bandSize = { w: 0, h: 0 }
   let sizedFor = ""
   let editing = false
+  /** True while a drag is on its way out of the menu (see setSteppedAside). */
+  let steppedAside = false
   /** The layout as it was when configure mode opened, for Cancel. */
   let snapshot = ""
   let pages: BuiltPage[] = []
@@ -64,6 +67,10 @@ export function createShell() {
     power.disarm()
     current().hide()
     win.visible = false
+    // Only once the surface is gone, so that it takes effect the next time
+    // the menu opens: asking for the keyboard back and then closing in the
+    // same breath leaves the window underneath deaf to the next click.
+    setSteppedAside(false)
   }
 
   const power = createPowerButtons(hide)
@@ -79,6 +86,37 @@ export function createShell() {
     setTimeout(() => {
       if (win.visible) win.keymode = Astal.Keymode.EXCLUSIVE
     }, 50)
+  }
+
+  /**
+   * Steps aside for a drag on its way out of the menu (PaneCtx.dragOut):
+   * nothing is drawn, the pointer falls through to the windows below, and
+   * the keyboard is given up — while the menu holds it exclusively the
+   * compositor keeps the pointer on the menu too. The surface itself stays
+   * mapped: the drag belongs to it and would end if it went away.
+   */
+  function setSteppedAside(aside: boolean) {
+    if (aside === steppedAside) return
+    steppedAside = aside
+    const region = new cairo.Region()
+    // Empty takes no input at all; a rectangle larger than any screen takes
+    // it all back (the surface may be unmapped by now, and have no size).
+    if (!aside) region.unionRectangle({ x: 0, y: 0, width: 1 << 15, height: 1 << 15 })
+    win.get_surface()?.set_input_region(region)
+    if (aside) win.add_css_class("stepped-aside")
+    else win.remove_css_class("stepped-aside")
+    win.keymode = aside ? Astal.Keymode.NONE : Astal.Keymode.EXCLUSIVE
+  }
+
+  const dragOut = {
+    begin: () => setSteppedAside(true),
+    end(dropped: boolean) {
+      if (!steppedAside) return
+      // Dropped on a window: the menu has done its job. Dropped on nothing:
+      // come back as it was, keyboard included.
+      if (dropped) hide()
+      else setSteppedAside(false)
+    },
   }
 
   function updateLamp() {
@@ -121,7 +159,7 @@ export function createShell() {
   // Pages are also built long after startup (a new page, Cancel), outside
   // the JSX tree, so each gets a scope of its own.
   const make = (page: Page) =>
-    detached(() => (page.kind === "files" ? buildFilesPage : buildPage)(page, { close: hide, regrab }, pageChanged))
+    detached(() => (page.kind === "files" ? buildFilesPage : buildPage)(page, { close: hide, regrab, dragOut }, pageChanged))
 
   /** Index of the pane holding keyboard focus on the current page, or -1. */
   function focusedPane(): number {
@@ -626,6 +664,11 @@ export function createShell() {
         case "regrab":
           regrab()
           break
+        case "aside":
+          // aside on | off | dropped: what a drag out of the menu does to it.
+          if (a === "on") dragOut.begin()
+          else dragOut.end(a === "dropped")
+          return JSON.stringify({ visible: win.visible, steppedAside, keymode: win.keymode })
         case "state":
           return JSON.stringify({ visible: win.visible, editing, page: currentId, focus: win.get_focus()?.constructor.name ?? null })
         case "type":

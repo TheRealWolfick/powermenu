@@ -1,8 +1,10 @@
 import { Gtk, Gdk } from "ags/gtk4"
 import Gio from "gi://Gio?version=2.0"
 import GLib from "gi://GLib?version=2.0"
+import GdkPixbuf from "gi://GdkPixbuf?version=2.0"
 import Pango from "gi://Pango?version=1.0"
 import { execAsync } from "ags/process"
+import System from "system"
 import type { BuiltPage } from "../layout/Deck"
 import { getState, updateState, type Page } from "../layout/config"
 import { detached, Key, timeMarkup } from "../panes/Pane"
@@ -28,6 +30,10 @@ const TEXT_PREVIEW_LINES = 30
 const PREVIEW_VISUAL_HEIGHT = 260
 /** Largest image that is decoded for a preview. */
 const IMAGE_PREVIEW_MAX = 30 * 1024 * 1024
+/** Image types that may hold several frames; their preview plays. */
+const ANIMATED_TYPES = new Set(["image/gif", "image/webp", "image/apng", "image/png"])
+/** How long a picture must stay selected before its animation is decoded. */
+const ANIMATION_START_MS = 150
 const TEXT_TYPES = /^(text\/|application\/(json|javascript|xml|x-shellscript|toml|x-yaml|x-desktop|sql))/
 
 type Tab = { uri: string; back: string[]; forward: string[] }
@@ -217,6 +223,8 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
   let renameEntry: Gtk.Entry | null = null
   /** Guards against a slow preview load landing after a newer selection. */
   let previewGeneration = 0
+  /** The pending frame (or start) of the animated preview; 0 when nothing is playing. */
+  let animationTimer = 0
   let favoriteToggle: Gtk.Button
   const placeButtons = new Map<string, Gtk.Button>()
   const sortButtons = new Map<SortKey, Gtk.Button>()
@@ -520,8 +528,52 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     ) as Gtk.Widget
   }
 
+  function stopAnimation() {
+    if (animationTimer) GLib.source_remove(animationTimer)
+    animationTimer = 0
+  }
+
+  /**
+   * Plays `path` in `picture` if it turns out to have more than one frame.
+   * The picture already shows the first frame; decoding starts only once
+   * the selection has rested, so arrowing down a folder of GIFs stays quick.
+   * Frames are decoded one at a time as they are shown.
+   */
+  function playAnimation(picture: Gtk.Picture, path: string, mine: number) {
+    animationTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT_IDLE, ANIMATION_START_MS, () => {
+      animationTimer = 0
+      if (mine !== previewGeneration) return GLib.SOURCE_REMOVE
+      let iter: GdkPixbuf.PixbufAnimationIter
+      try {
+        const animation = GdkPixbuf.PixbufAnimation.new_from_file(path)
+        if (animation.is_static_image()) return GLib.SOURCE_REMOVE
+        iter = animation.get_iter(null)
+      } catch {
+        // Not something the loader can animate: the still frame stays.
+        return GLib.SOURCE_REMOVE
+      }
+      const frame = () => {
+        animationTimer = 0
+        if (mine !== previewGeneration) return
+        // A copy: the iterator draws the next frame into the same pixels.
+        const pixbuf = iter.get_pixbuf().copy()
+        if (pixbuf) picture.set_paintable(Gdk.Texture.new_for_pixbuf(pixbuf))
+        const delay = iter.get_delay_time()
+        if (delay < 0) return // the last frame of an animation that does not loop
+        animationTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT_IDLE, Math.max(delay, 20), () => {
+          iter.advance(null)
+          frame()
+          return GLib.SOURCE_REMOVE
+        })
+      }
+      frame()
+      return GLib.SOURCE_REMOVE
+    })
+  }
+
   function renderPreview() {
     const mine = ++previewGeneration
+    stopAnimation()
     const info = selected()
     let child: Gtk.Widget | null
     while ((child = previewBox.get_first_child())) previewBox.remove(child)
@@ -561,6 +613,8 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
         visual = (
           <Gtk.Picture class="preview-image" file={file} contentFit={Gtk.ContentFit.CONTAIN} canShrink heightRequest={PREVIEW_VISUAL_HEIGHT} />
         ) as Gtk.Widget
+        const path = file.get_path()
+        if (path && ANIMATED_TYPES.has(type)) playAnimation(visual as Gtk.Picture, path, mine)
       } else if (!dir && TEXT_TYPES.test(type) && size <= TEXT_PREVIEW_MAX) {
         let text!: Gtk.Label
         visual = (
@@ -661,19 +715,65 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
   const factory = new Gtk.SignalListItemFactory()
   factory.connect("setup", (_f, object) => {
     const item = object as Gtk.ListItem
-    item.set_child(
-      detached(
+    const row = detached(
+      () =>
+        (
+          <box class="file-row" spacing={12}>
+            <image pixelSize={18} />
+            <label xalign={0} hexpand ellipsize={Pango.EllipsizeMode.MIDDLE} />
+            <label class="dim small file-size" xalign={1} />
+            <label class="dim small file-time" xalign={1} useMarkup />
+          </box>
+        ) as Gtk.Widget,
+    )
+    item.set_child(row)
+
+    // Rows drag out of the menu, onto whatever window is underneath: the
+    // menu steps aside for as long as the drag lasts (see PaneCtx.dragOut).
+    const source = new Gtk.DragSource({ actions: Gdk.DragAction.COPY })
+    let cancelled = false
+    source.connect("prepare", () => {
+      const info = item.get_item() as Gio.FileInfo | null
+      // Only real files: other programs can't read trash: or remote URIs.
+      if (!info || !fileOf(info).get_path()) return null
+      const file = fileOf(info)
+      const bytes = (text: string) => new GLib.Bytes(new TextEncoder().encode(text))
+      return Gdk.ContentProvider.new_union([
+        Gdk.ContentProvider.new_for_bytes("text/uri-list", bytes(file.get_uri() + "\r\n")),
+        Gdk.ContentProvider.new_for_bytes("text/plain;charset=utf-8", bytes(file.get_path()!)),
+      ])
+    })
+    source.connect("drag-begin", (_s, drag) => {
+      cancelled = false
+      const info = item.get_item() as Gio.FileInfo
+      selection.set_selected(item.get_position())
+      const chip = detached(
         () =>
           (
-            <box class="file-row" spacing={12}>
-              <image pixelSize={18} />
-              <label xalign={0} hexpand ellipsize={Pango.EllipsizeMode.MIDDLE} />
-              <label class="dim small file-size" xalign={1} />
-              <label class="dim small file-time" xalign={1} useMarkup />
+            <box class="drag-chip" spacing={8}>
+              <image gicon={info.get_symbolic_icon() ?? Gio.ThemedIcon.new("text-x-generic-symbolic")} pixelSize={18} />
+              <label label={info.get_display_name()} ellipsize={Pango.EllipsizeMode.MIDDLE} maxWidthChars={32} />
             </box>
           ) as Gtk.Widget,
-      ),
-    )
+      )
+      ;(Gtk.DragIcon.get_for_drag(drag) as Gtk.DragIcon).set_child(chip)
+      ctx.dragOut.begin()
+    })
+    source.connect("drag-cancel", () => {
+      cancelled = true
+      return false
+    })
+    source.connect("drag-end", () => {
+      ctx.dragOut.end(!cancelled)
+      // The compositor treats the drag as still in progress, and withholds
+      // clicks from every window, until its data source is destroyed. That
+      // happens when the last reference to the drag goes, and the last one
+      // is the JavaScript wrapper these handlers were handed: without a
+      // collection it lingers for seconds.
+      setTimeout(() => System.gc(), 0)
+      setTimeout(() => System.gc(), 150)
+    })
+    row.add_controller(source)
   })
   factory.connect("bind", (_f, object) => {
     const item = object as Gtk.ListItem
@@ -790,6 +890,8 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
           <label class="dim" label="up" />
           <Key label="Ctrl+H" />
           <label class="dim" label="hidden" />
+          <Key label="Drag" />
+          <label class="dim" label="drop on a window" />
         </box>
       </box>
 
@@ -842,7 +944,7 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
       // Free space, trash contents and the like may have changed meanwhile.
       renderPreview()
     },
-    hide() {},
+    hide: stopAnimation,
     setEditing() {},
     setTree() {},
     addWidget() {},

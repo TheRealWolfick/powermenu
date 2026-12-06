@@ -11,6 +11,14 @@ export type PaneCtx = {
    * leave Esc and every other shortcut dead until the menu is reopened.
    */
   regrab(): void
+  /**
+   * Lets a drag leave the menu. The menu covers the whole screen, so a
+   * drag that starts in it could otherwise only ever be dropped on it:
+   * `begin` makes the menu invisible and transparent to the pointer, so
+   * the windows underneath show and take the drop. `end` closes the menu
+   * if the drop landed somewhere, and brings it back if it did not.
+   */
+  dragOut: { begin(): void; end(dropped: boolean): void }
 }
 
 /** One live pane on a page. A pane type may be instantiated several times. */
