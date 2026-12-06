@@ -1,71 +1,34 @@
 import app from "ags/gtk4/app"
-import Gtk from "gi://Gtk?version=4.0"
 import style from "./style.css"
-import {
-  BackdropWindow,
-  MediaWindow,
-  LevelsWindow,
-  ScriptButtonWindows,
-  SearchWindow,
-  CalendarWindow,
-  NetworkWindow,
-  PowerWindow,
-} from "./widgets/Panels"
-import { createClipboard } from "./widgets/Clipboard"
-import { createNotifications } from "./widgets/Notifications"
+import GLib from "gi://GLib?version=2.0"
+import { createShell } from "./shell/Shell"
 
-const LEVELS_TOP = 240
-const SCRIPTS_TOP = 370
-
-let windows: Gtk.Window[] = []
-let clipboard: ReturnType<typeof createClipboard>
-let notifications: ReturnType<typeof createNotifications>
-
-function setVisible(visible: boolean) {
-  for (const w of windows) w.visible = visible
-  clipboard?.setVisible(visible)
-  notifications?.setVisible(visible)
-  if (visible) {
-    clipboard?.refresh()
-    notifications?.refresh()
-  }
-}
+let shell: ReturnType<typeof createShell> | undefined
 
 app.start({
-  instanceName: "wufufu-powermenu",
+  // WUFUFU_INSTANCE lets a development copy run beside the real one.
+  instanceName: GLib.getenv("WUFUFU_INSTANCE") ?? "wufufu-powermenu",
   css: style,
+  // ags request -i wufufu-powermenu toggle | show | hide | page <id or number>
   requestHandler(argv, res) {
+    if (!shell) return res("not ready")
     switch (argv[0]) {
       case "toggle":
-        setVisible(!windows[0]?.visible)
+        shell.toggle()
         return res("ok")
       case "show":
-        setVisible(true)
+        shell.show()
         return res("ok")
       case "hide":
-        setVisible(false)
+        shell.hide()
         return res("ok")
+      case "page":
+        return res(shell.page(argv[1] ?? "") ? "ok" : `no such page; have: ${shell.pages().join(", ")}`)
       default:
         return res("unknown command")
     }
   },
   main() {
-    const monitor = app.monitors[0]
-    const close = () => setVisible(false)
-
-    const backdrop = BackdropWindow({ gdkmonitor: monitor, onClose: close }) as Gtk.Window
-    const media = MediaWindow({ gdkmonitor: monitor }) as Gtk.Window
-    const levels = LevelsWindow({ gdkmonitor: monitor, marginTop: LEVELS_TOP }) as Gtk.Window
-    const scripts = ScriptButtonWindows({ gdkmonitor: monitor, marginTop: SCRIPTS_TOP })
-    const search = SearchWindow({ gdkmonitor: monitor, onClose: close }) as Gtk.Window
-    const calendar = CalendarWindow({ gdkmonitor: monitor }) as Gtk.Window
-    const network = NetworkWindow({ gdkmonitor: monitor }) as Gtk.Window
-    const power = PowerWindow({ gdkmonitor: monitor }) as Gtk.Window
-
-    windows = [backdrop, media, levels, ...scripts, search, calendar, network, power]
-    windows.forEach((w) => app.add_window(w))
-
-    clipboard = createClipboard({ gdkmonitor: monitor, onClose: close })
-    notifications = createNotifications({ gdkmonitor: monitor })
+    shell = createShell()
   },
 })
