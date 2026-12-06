@@ -2,7 +2,7 @@ import { Gtk, Gdk } from "ags/gtk4"
 import GObject from "gi://GObject?version=2.0"
 import { Key } from "../panes/Pane"
 import { PANES } from "../panes/registry"
-import { SURFACES, type Surface } from "../theme/theme"
+import { SURFACES, TEXTURES, type Surface, type Texture } from "../theme/theme"
 
 /** Icons offered for pages. */
 export const PAGE_ICONS = [
@@ -157,7 +157,9 @@ export type ToolbarHooks = {
   setGap(value: number): void
   /** Background for the page being edited. */
   setSurface(surface: Surface): void
-  /** Use the current page's background on every page. */
+  /** Grain for the page being edited. */
+  setTexture(texture: Texture): void
+  /** Use the current page's background and texture on every page. */
   surfaceForAll(): void
 }
 
@@ -169,68 +171,86 @@ export function createToolbar(hooks: ToolbarHooks) {
   let gapLabel: Gtk.Label
   let warning: Gtk.Label
   const surfaceButtons = new Map<Surface, Gtk.Button>()
+  const textureButtons = new Map<Texture, Gtk.Button>()
 
   const widget = (
-    <box class="toolbar" spacing={10} visible={false}>
-      <button class="btn primary" onClicked={hooks.done}>
-        <box spacing={8}>
-          <image iconName="object-select-symbolic" pixelSize={16} />
-          <label label="Done" />
+    <box class="toolbar" orientation={Gtk.Orientation.VERTICAL} spacing={10} visible={false}>
+      {/* Appearance of the page being edited, above the main controls. */}
+      <box spacing={10}>
+        <box class="btn" spacing={10}>
+          <label label="background" />
+          {SURFACES.map((surface) => (
+            <button
+              class="text-btn"
+              label={surface}
+              tooltipText={`Use the ${surface} background on this page`}
+              $={(self) => surfaceButtons.set(surface, self)}
+              onClicked={() => hooks.setSurface(surface)}
+            />
+          ))}
+          <button class="text-btn" label="→ all pages" tooltipText="Use this page's background and texture on every page" onClicked={hooks.surfaceForAll} />
         </box>
-      </button>
-      <button class="btn" onClicked={hooks.cancel}>
-        <box spacing={8}>
-          <label label="Cancel" />
-          <Key label="Esc" />
+        <box class="btn" spacing={10}>
+          <label label="texture" />
+          {TEXTURES.map((texture) => (
+            <button
+              class="text-btn"
+              label={texture}
+              tooltipText={`Use the ${texture} texture on this page`}
+              $={(self) => textureButtons.set(texture, self)}
+              onClicked={() => hooks.setTexture(texture)}
+            />
+          ))}
         </box>
-      </button>
-      <button class="btn" label="Reset page" tooltipText="Put this page back to its default layout" onClicked={hooks.reset} />
-      <box class="btn" spacing={10}>
-        <label label="pane opacity" />
-        <slider
-          class="level"
-          widthRequest={150}
-          min={0.5}
-          max={1}
-          $={(self) => (opacity = self)}
-          onChangeValue={(_s, _t, v) => {
-            const value = Math.min(1, Math.max(0.5, v))
-            opacityLabel.label = `${Math.round(value * 100)}%`
-            hooks.setOpacity(value)
-          }}
-        />
-        <label class="dim small value" xalign={1} $={(self) => (opacityLabel = self)} />
       </box>
-      <box class="btn" spacing={10}>
-        <label label="gaps" />
-        <slider
-          class="level"
-          widthRequest={100}
-          min={0}
-          max={24}
-          $={(self) => (gap = self)}
-          onChangeValue={(_s, _t, v) => {
-            const value = Math.round(Math.min(24, Math.max(0, v)))
-            gapLabel.label = `${value} px`
-            hooks.setGap(value)
-          }}
-        />
-        <label class="dim small value" xalign={1} $={(self) => (gapLabel = self)} />
-      </box>
-      <box class="btn" spacing={10}>
-        <label label="background" />
-        {SURFACES.map((surface) => (
-          <button
-            class="text-btn"
-            label={surface}
-            tooltipText={`Use the ${surface} background on this page`}
-            $={(self) => surfaceButtons.set(surface, self)}
-            onClicked={() => hooks.setSurface(surface)}
+      <box spacing={10}>
+        <button class="btn primary" onClicked={hooks.done}>
+          <box spacing={8}>
+            <image iconName="object-select-symbolic" pixelSize={16} />
+            <label label="Done" />
+          </box>
+        </button>
+        <button class="btn" onClicked={hooks.cancel}>
+          <box spacing={8}>
+            <label label="Cancel" />
+            <Key label="Esc" />
+          </box>
+        </button>
+        <button class="btn" label="Reset page" tooltipText="Put this page back to its default layout" onClicked={hooks.reset} />
+        <box class="btn" spacing={10}>
+          <label label="pane opacity" />
+          <slider
+            class="level"
+            widthRequest={150}
+            min={0.5}
+            max={1}
+            $={(self) => (opacity = self)}
+            onChangeValue={(_s, _t, v) => {
+              const value = Math.min(1, Math.max(0.5, v))
+              opacityLabel.label = `${Math.round(value * 100)}%`
+              hooks.setOpacity(value)
+            }}
           />
-        ))}
-        <button class="text-btn" label="→ all pages" tooltipText="Use this page's background on every page" onClicked={hooks.surfaceForAll} />
+          <label class="dim small value" xalign={1} $={(self) => (opacityLabel = self)} />
+        </box>
+        <box class="btn" spacing={10}>
+          <label label="gaps" />
+          <slider
+            class="level"
+            widthRequest={100}
+            min={0}
+            max={24}
+            $={(self) => (gap = self)}
+            onChangeValue={(_s, _t, v) => {
+              const value = Math.round(Math.min(24, Math.max(0, v)))
+              gapLabel.label = `${value} px`
+              hooks.setGap(value)
+            }}
+          />
+          <label class="dim small value" xalign={1} $={(self) => (gapLabel = self)} />
+        </box>
+        <label class="warning" $={(self) => (warning = self)} />
       </box>
-      <label class="warning" $={(self) => (warning = self)} />
     </box>
   ) as Gtk.Box
 
@@ -243,9 +263,13 @@ export function createToolbar(hooks: ToolbarHooks) {
       gap.set_value(gapValue)
       gapLabel.label = `${gapValue} px`
     },
-    setSurface(current: Surface) {
+    setSurface(current: Surface, currentTexture: Texture) {
       for (const [surface, button] of surfaceButtons) {
         if (surface === current) button.add_css_class("active")
+        else button.remove_css_class("active")
+      }
+      for (const [texture, button] of textureButtons) {
+        if (texture === currentTexture) button.add_css_class("active")
         else button.remove_css_class("active")
       }
     },

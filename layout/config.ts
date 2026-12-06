@@ -2,7 +2,7 @@ import Gio from "gi://Gio?version=2.0"
 import GLib from "gi://GLib?version=2.0"
 import { normalize, type Node } from "./tree"
 import { defaultHomeTree, defaultLayout } from "./defaults"
-import { SURFACES, type Surface } from "../theme/theme"
+import { defaultTexture, SURFACES, TEXTURES, type Surface, type Texture } from "../theme/theme"
 
 export type Page = {
   id: string
@@ -14,6 +14,8 @@ export type Page = {
   tree?: Node
   /** Pane background for this page; unset = the layout's default. */
   surface?: Surface
+  /** Grain over this page's panes; unset = whatever suits its surface. */
+  texture?: Texture
 }
 
 export type Layout = {
@@ -32,6 +34,13 @@ const surfaceOf = (v: unknown): Surface | undefined => (SURFACES.includes(v as S
  * given one defaults to matte: long lists of names read better on a
  * smooth, opaque surface than through textured glass.
  */
+const textureOf = (v: unknown): Texture | undefined => (TEXTURES.includes(v as Texture) ? (v as Texture) : undefined)
+
+/** The grain a page is drawn with: its own choice, else the one its surface implies. */
+export function pageTexture(layout: Layout, page: Page): Texture {
+  return page.texture ?? defaultTexture(pageSurface(layout, page))
+}
+
 export function pageSurface(layout: Layout, page: Page): Surface {
   return page.surface ?? (page.kind === "files" ? "matte" : layout.surface)
 }
@@ -86,6 +95,7 @@ function validate(raw: unknown): Layout {
       builtin: p.builtin === true || undefined,
       tree: kind === "widgets" ? (normalize(p.tree) ?? undefined) : undefined,
       surface: surfaceOf(p.surface),
+      texture: textureOf(p.texture),
     })
   }
   // Built-in pages always exist, even if a hand edit dropped them.

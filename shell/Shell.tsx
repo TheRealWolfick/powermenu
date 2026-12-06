@@ -6,6 +6,7 @@ import {
   getState,
   loadLayout,
   pageSurface,
+  pageTexture,
   saveLayout,
   updateState,
   type Layout,
@@ -16,7 +17,7 @@ import { buildPage, type BuiltPage, type Zone } from "../layout/Deck"
 import { remove } from "../layout/tree"
 import { createShelf, createToolbar, PAGE_ICONS } from "../edit/EditBar"
 import { detached, Key } from "../panes/Pane"
-import { setBand, setLampTargets, setOpacity, type Surface } from "../theme/theme"
+import { setBand, setLampTargets, setOpacity, type Surface, type Texture } from "../theme/theme"
 import { createPowerButtons } from "./PowerButtons"
 
 const { TOP, BOTTOM, LEFT, RIGHT } = Astal.WindowAnchor
@@ -72,14 +73,15 @@ export function createShell() {
     if (!pages.length) return
     const offset = RAIL_WIDTH + layout.gap
     const surface = pageSurface(layout, current().page)
+    const texture = pageTexture(layout, current().page)
     setLampTargets([
       // The rail belongs to whichever page is showing, so it matches it.
-      { name: "rail", x: 0, y: 0, surface },
+      { name: "rail", x: 0, y: 0, surface, texture },
       // The shelf sits above the band, so its lamp position is negative.
       { name: "shelf", x: 0, y: -Math.round(bandSize.h / 2), surface: "frosted" },
       ...current()
         .lampTargets()
-        .map((t) => ({ ...t, x: t.x + offset, surface })),
+        .map((t) => ({ ...t, x: t.x + offset, surface, texture })),
     ])
   }
 
@@ -94,7 +96,7 @@ export function createShell() {
       placed: current().widgets(),
     })
     toolbar.setWarnings(current().warnings())
-    toolbar.setSurface(pageSurface(layout, page))
+    toolbar.setSurface(pageSurface(layout, page), pageTexture(layout, page))
   }
 
   /** Runs after any page relayouts itself. */
@@ -337,13 +339,19 @@ export function createShell() {
       current().page.surface = surface
       pageChanged()
     },
+    setTexture(texture: Texture) {
+      current().page.texture = texture
+      pageChanged()
+    },
     surfaceForAll() {
-      // Makes the current page's background the default and clears every
-      // page's own choice, so they all follow it.
-      layout.surface = pageSurface(layout, current().page)
-      for (const p of layout.pages) delete p.surface
-      // Files would otherwise fall back to its own default.
-      for (const p of layout.pages) if (p.kind === "files") p.surface = layout.surface
+      // Copies the current page's background and texture to every page.
+      const surface = pageSurface(layout, current().page)
+      const texture = pageTexture(layout, current().page)
+      layout.surface = surface
+      for (const p of layout.pages) {
+        p.surface = surface
+        p.texture = texture
+      }
       pageChanged()
     },
   })
@@ -583,6 +591,10 @@ export function createShell() {
           return String(p.drop(a, b === "-" ? null : b, (c ?? "center") as Zone))
         case "drag":
           return String(p.dragBoundary(Number(a), Number(b)))
+        case "texture":
+          current().page.texture = a as Texture
+          pageChanged()
+          break
         case "surface":
           current().page.surface = a as Surface
           pageChanged()
