@@ -69,6 +69,19 @@ export function createShell() {
 
   const power = createPowerButtons(hide)
 
+  /**
+   * Makes the compositor hand the keyboard back to the menu, by dropping
+   * and immediately re-requesting exclusive keyboard focus (see
+   * PaneCtx.regrab for why this is needed after a drag).
+   */
+  function regrab() {
+    if (!win.visible) return
+    win.keymode = Astal.Keymode.ON_DEMAND
+    setTimeout(() => {
+      if (win.visible) win.keymode = Astal.Keymode.EXCLUSIVE
+    }, 50)
+  }
+
   function updateLamp() {
     if (!pages.length) return
     const offset = RAIL_WIDTH + layout.gap
@@ -78,7 +91,9 @@ export function createShell() {
       // The rail belongs to whichever page is showing, so it matches it.
       { name: "rail", x: 0, y: 0, surface, texture },
       // The shelf sits above the band, so its lamp position is negative.
-      { name: "shelf", x: 0, y: -Math.round(bandSize.h / 2), surface: "frosted" },
+      // Always plain: it is a tool, and its small text has to stay readable
+      // whatever background the page underneath is using.
+      { name: "shelf", x: 0, y: -Math.round(bandSize.h / 2), surface: "matte", texture: "none" },
       ...current()
         .lampTargets()
         .map((t) => ({ ...t, x: t.x + offset, surface, texture })),
@@ -108,7 +123,7 @@ export function createShell() {
   // Pages are also built long after startup (a new page, Cancel), outside
   // the JSX tree, so each gets a scope of its own.
   const make = (page: Page) =>
-    detached(() => (page.kind === "files" ? buildFilesPage : buildPage)(page, { close: hide }, pageChanged))
+    detached(() => (page.kind === "files" ? buildFilesPage : buildPage)(page, { close: hide, regrab }, pageChanged))
 
   /** Index of the pane holding keyboard focus on the current page, or -1. */
   function focusedPane(): number {
@@ -228,13 +243,20 @@ export function createShell() {
   function leaveEdit(save: boolean) {
     if (!editing) return
     editing = false
-    if (save) saveLayout(layout)
-    else {
-      layout = JSON.parse(snapshot) as Layout
-      setOpacity(layout.opacity)
-      buildPages()
+    try {
+      if (save) saveLayout(layout)
+      else {
+        layout = JSON.parse(snapshot) as Layout
+        setOpacity(layout.opacity)
+        buildPages()
+      }
+    } catch (e) {
+      console.error(e)
+    } finally {
+      // Whatever happened above, never leave the edit controls on screen
+      // with configure mode already off: Esc would then seem to do nothing.
+      applyEditMode()
     }
-    applyEditMode()
     if (win.visible) focusDefault()
   }
 
@@ -250,6 +272,11 @@ export function createShell() {
     for (const p of pages) p.setEditing(editing)
     rebuildRail()
     refreshEditUi()
+    // Hiding the gear passes focus to the next widget, the page-name field,
+    // where stray typing would rename the page. Put it on Done instead
+    // (so Enter confirms, as Esc cancels) — a tick later, after GTK has
+    // finished moving focus on its own.
+    if (editing) setTimeout(() => editing && toolbar.focus(), 0)
   }
 
   function addPage() {
@@ -317,6 +344,7 @@ export function createShell() {
     },
     movePage,
     removePage,
+    regrab,
   })
 
   const toolbar = createToolbar({
@@ -574,7 +602,7 @@ export function createShell() {
     },
     /**
      * Scripted stand-ins for pointer and keyboard input, for testing
-     * without a seat: type <text> | add <widget> | drop <payload> <pane>
+     * without a seat: state | type <text> | add <widget> | drop <payload> <pane>
      * <zone> | drag <boundary> <px> | newpage | rmpage | mvpage <delta>;
      * anything else goes to the current page (Files: go, select, …).
      */
@@ -582,6 +610,16 @@ export function createShell() {
       const [op, a, b, c] = argv
       const p = current()
       switch (op) {
+        case "press-configure":
+          // As a click would: the button has focus when it is activated.
+          configure.grab_focus()
+          configure.activate()
+          break
+        case "regrab":
+          regrab()
+          break
+        case "state":
+          return JSON.stringify({ visible: win.visible, editing, page: currentId, focus: win.get_focus()?.constructor.name ?? null })
         case "type":
           return String(type(argv.slice(1).join(" ")))
         case "add":

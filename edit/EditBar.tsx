@@ -24,6 +24,8 @@ export type ShelfHooks = {
   setIcon(icon: string): void
   movePage(delta: number): void
   removePage(): void
+  /** Takes the keyboard back after a drag (see PaneCtx.regrab). */
+  regrab(): void
 }
 
 export type ShelfState = {
@@ -95,6 +97,11 @@ export function createShelf(hooks: ShelfHooks) {
                 $={(self) => {
                   const source = new Gtk.DragSource({ actions: Gdk.DragAction.COPY })
                   source.connect("prepare", () => Gdk.ContentProvider.new_for_value(`new:${def.id}`))
+                  source.connect("drag-end", () => hooks.regrab())
+                  source.connect("drag-cancel", () => {
+                    hooks.regrab()
+                    return false
+                  })
                   self.add_controller(source)
                   // Deferred: the status label is created after this runs.
                   setTimeout(() => cards.set(def.id, { button: self, status }), 0)
@@ -170,6 +177,7 @@ export function createToolbar(hooks: ToolbarHooks) {
   let gap: Gtk.Scale
   let gapLabel: Gtk.Label
   let warning: Gtk.Label
+  let done: Gtk.Button
   const surfaceButtons = new Map<Surface, Gtk.Button>()
   const textureButtons = new Map<Texture, Gtk.Button>()
 
@@ -204,7 +212,7 @@ export function createToolbar(hooks: ToolbarHooks) {
         </box>
       </box>
       <box spacing={10}>
-        <button class="btn primary" onClicked={hooks.done}>
+        <button class="btn primary" $={(self) => (done = self)} onClicked={hooks.done}>
           <box spacing={8}>
             <image iconName="object-select-symbolic" pixelSize={16} />
             <label label="Done" />
@@ -273,6 +281,8 @@ export function createToolbar(hooks: ToolbarHooks) {
         else button.remove_css_class("active")
       }
     },
+    /** Puts keyboard focus on Done. */
+    focus: () => void done.grab_focus(),
     setWarnings(count: number) {
       warning.label = count === 0 ? "" : count === 1 ? "1 pane below its recommended size" : `${count} panes below their recommended size`
     },

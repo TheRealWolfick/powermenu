@@ -219,6 +219,11 @@ export function buildPage(page: Page, ctx: PaneCtx, onChanged: () => void): Buil
     const face = { root, size, note }
     const source = new Gtk.DragSource({ actions: Gdk.DragAction.COPY })
     source.connect("prepare", () => Gdk.ContentProvider.new_for_value(`pane:${id}`))
+    source.connect("drag-end", () => ctx.regrab())
+    source.connect("drag-cancel", () => {
+      ctx.regrab()
+      return false
+    })
     root.add_controller(source)
     acceptDrops(root, id, face)
     return face
@@ -348,7 +353,9 @@ export function buildPage(page: Page, ctx: PaneCtx, onChanged: () => void): Buil
     page.tree = dragHandle(page.tree, grabbed, Math.round(grabbed.dir === "row" ? dx : dy))
     relayout()
   })
-  resize.connect("drag-end", () => (grabbed = null))
+  resize.connect("drag-end", () => {
+    grabbed = null
+  })
   fixed.add_controller(resize)
   acceptDrops(placeholder, null)
 

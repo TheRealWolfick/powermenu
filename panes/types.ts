@@ -4,6 +4,13 @@ import type Gtk from "gi://Gtk?version=4.0"
 export type PaneCtx = {
   /** Closes the whole menu (after launching an app, copying an item, …). */
   close(): void
+  /**
+   * Re-asserts the menu's hold on the keyboard. A Wayland drag-and-drop
+   * takes keyboard focus away from the surface that started it, and it is
+   * not reliably handed back to a layer surface afterwards — which would
+   * leave Esc and every other shortcut dead until the menu is reopened.
+   */
+  regrab(): void
 }
 
 /** One live pane on a page. A pane type may be instantiated several times. */
