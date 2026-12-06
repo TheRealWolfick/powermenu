@@ -65,7 +65,9 @@ export const levels: PaneDef = {
     let pending: number | null = null
     let sendTimer = 0
 
-    // `light` is slow enough that running it for every drag event queues
+    // brightnessctl goes through logind, so it needs no group membership
+    // or setuid helper (unlike `light`, whose writes are refused here).
+    // Running it for every drag event would still queue
     // up dozens of processes; send the latest value at most every 60 ms.
     function setBrightness(value: number) {
       pending = value
@@ -73,7 +75,9 @@ export const levels: PaneDef = {
       sendTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 60, () => {
         sendTimer = 0
         if (pending !== null) {
-          execAsync(["light", "-S", (pending * 100).toFixed(0)]).catch((e: Error) => console.error(e))
+          execAsync(["brightnessctl", "-q", "-c", "backlight", "set", `${Math.max(1, Math.round(pending * 100))}%`]).catch(
+            (e: Error) => console.error(e),
+          )
           pending = null
         }
         return GLib.SOURCE_REMOVE
@@ -81,9 +85,10 @@ export const levels: PaneDef = {
     }
 
     function readBrightness() {
-      execAsync(["light", "-G"])
+      // Machine-readable form: "device,class,current,percent%,max".
+      execAsync(["brightnessctl", "-m", "-c", "backlight"])
         .then((out) => {
-          const v = parseFloat(out) / 100
+          const v = parseFloat(out.trim().split("\n").pop()?.split(",")[3] ?? "") / 100
           if (brightness && Number.isFinite(v)) brightness.set_value(Math.max(0, Math.min(1, v)))
         })
         .catch(() => {})
