@@ -34,6 +34,8 @@ const IMAGE_PREVIEW_MAX = 30 * 1024 * 1024
 const ANIMATED_TYPES = new Set(["image/gif", "image/webp", "image/apng", "image/png"])
 /** How long a picture must stay selected before its animation is decoded. */
 const ANIMATION_START_MS = 150
+/** How file managers mark files on the clipboard: "copy" or "cut", then one URI per line. */
+const COPIED_FILES = "x-special/gnome-copied-files"
 const TEXT_TYPES = /^(text\/|application\/(json|javascript|xml|x-shellscript|toml|x-yaml|x-desktop|sql))/
 
 type Tab = { uri: string; back: string[]; forward: string[] }
@@ -150,6 +152,36 @@ function fixedPlaces(): { top: Place[]; bottom: Place[] } {
   }
 }
 
+const bytesOf = (text: string) => new GLib.Bytes(new TextEncoder().encode(text))
+const countOf = (n: number) => `${n} ${n === 1 ? "item" : "items"}`
+const messageOf = (e: unknown) => String((e as Error).message ?? e).trim()
+
+/** Files as other programs take them, by drag or from the clipboard: a URI list, and the paths as text. */
+function filesContent(files: Gio.File[], verb?: "copy" | "cut"): Gdk.ContentProvider {
+  const uris = files.map((f) => f.get_uri())
+  // (Not GTK's own file list: that also advertises the sandbox portal's
+  // formats, which Chromium prefers and which arrive empty here.)
+  const parts = [
+    Gdk.ContentProvider.new_for_bytes("text/uri-list", bytesOf(uris.map((u) => u + "\r\n").join(""))),
+    Gdk.ContentProvider.new_for_bytes("text/plain;charset=utf-8", bytesOf(files.map((f) => f.get_path()).join("\n"))),
+  ]
+  if (verb) parts.unshift(Gdk.ContentProvider.new_for_bytes(COPIED_FILES, bytesOf(`${verb}\n${uris.join("\n")}`)))
+  return Gdk.ContentProvider.new_union(parts)
+}
+
+/** A path in `dir` for `name` that is not taken: "name (copy).ext", "name (copy 2).ext", … */
+function freePath(dir: string, name: string, isFolder: boolean): string {
+  const at = (n: string) => GLib.build_filenamev([dir, n])
+  if (!GLib.file_test(at(name), GLib.FileTest.EXISTS)) return at(name)
+  const dot = isFolder ? -1 : name.lastIndexOf(".")
+  const stem = dot > 0 ? name.slice(0, dot) : name
+  const ext = dot > 0 ? name.slice(dot) : ""
+  for (let n = 1; ; n++) {
+    const candidate = at(`${stem} (copy${n > 1 ? " " + n : ""})${ext}`)
+    if (!GLib.file_test(candidate, GLib.FileTest.EXISTS)) return candidate
+  }
+}
+
 let serial = 0
 
 /**
@@ -202,12 +234,32 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     if (order === 0) return sort.key === "name" && sort.descending ? -byName : byName
     return sort.descending ? -order : order
   })
-  const selection = new Gtk.SingleSelection({
+  // Several rows can be selected: Ctrl-click, Shift-click, Shift+arrows, Ctrl+A.
+  const selection = new Gtk.MultiSelection({
     model: new Gtk.SortListModel({ model: new Gtk.FilterListModel({ model: directory, filter }), sorter }),
-    autoselect: false,
-    canUnselect: true,
   })
-  const selected = () => selection.get_selected_item() as Gio.FileInfo | null
+  function selectedItems(): Gio.FileInfo[] {
+    const set = selection.get_selection()
+    const items: Gio.FileInfo[] = []
+    for (let i = 0; i < set.get_size(); i++) items.push(selection.get_item(set.get_nth(i)) as Gio.FileInfo)
+    return items
+  }
+  /** The selected item when there is exactly one: what rename and the preview act on. */
+  const selected = () => {
+    const items = selectedItems()
+    return items.length === 1 ? items[0] : null
+  }
+  /** Makes the selection exactly the rows for `uris`. */
+  function selectUris(uris: Set<string>) {
+    const n = selection.get_n_items()
+    const chosen = Gtk.Bitset.new_empty()
+    for (let i = 0; i < n; i++) {
+      if (uris.has(fileOf(selection.get_item(i) as Gio.FileInfo).get_uri())) chosen.add(i)
+    }
+    selection.set_selection(chosen, Gtk.Bitset.new_range(0, n))
+  }
+  /** The selection as it was when the pointer was last pressed on the list (see the rows' drag source). */
+  let pressed: Gio.File[] = []
 
   // ---- widgets, assigned as the tree below is built ----
   let root: Gtk.Box
@@ -215,7 +267,7 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
   let tabBar: Gtk.Box
   let pathEntry: Gtk.Entry
   let filterEntry: Gtk.Entry
-  let listView: Gtk.ListView
+  let listView!: Gtk.ListView
   let status: Gtk.Label
   let backBtn: Gtk.Button
   let forwardBtn: Gtk.Button
@@ -343,8 +395,10 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     const shown = selection.get_n_items()
     const total = directory.get_n_items()
     const hidden = total - shown
+    const chosen = selection.get_selection().get_size()
     setStatus(
-      `${shown} ${shown === 1 ? "item" : "items"}` +
+      countOf(shown) +
+        (chosen > 1 ? ` · ${chosen} selected` : "") +
         (hidden > 0 ? ` · ${hidden} ${filterText ? "filtered out or hidden" : "hidden"}` : ""),
     )
   }
@@ -356,7 +410,7 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     const { uri } = tab()
     if (filterEntry.text) filterEntry.text = ""
     directory.set_file(Gio.File.new_for_uri(uri))
-    selection.set_selected(Gtk.INVALID_LIST_POSITION)
+    selection.unselect_all()
     pathEntry.text = displayPath(uri)
     backBtn.sensitive = tab().back.length > 0
     forwardBtn.sensitive = tab().forward.length > 0
@@ -452,23 +506,108 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     }
   }
 
-  function copyPath(info: Gio.FileInfo) {
-    const file = fileOf(info)
-    execAsync(["wl-copy", "--", file.get_path() ?? file.get_uri()])
-      .then(() => setStatus("Path copied"))
+  function copyPath(items: Gio.FileInfo[]) {
+    const paths = items.map(fileOf).map((file) => file.get_path() ?? file.get_uri())
+    execAsync(["wl-copy", "--", paths.join("\n")])
+      .then(() => setStatus(paths.length === 1 ? "Path copied" : `${paths.length} paths copied`))
       .catch((e: Error) => setStatus(e.message, true))
   }
 
-  function trash(info: Gio.FileInfo) {
-    const name = info.get_display_name()
-    fileOf(info).trash_async(GLib.PRIORITY_DEFAULT, null, (file, res) => {
+  function trash(items: Gio.FileInfo[]) {
+    let left = items.length
+    const failed: string[] = []
+    for (const info of items) {
+      fileOf(info).trash_async(GLib.PRIORITY_DEFAULT, null, (file, res) => {
+        try {
+          file!.trash_finish(res)
+        } catch (e) {
+          failed.push(messageOf(e))
+        }
+        if (--left > 0) return
+        const moved = items.length - failed.length
+        if (failed.length) setStatus(failed[0] + (failed.length > 1 ? ` (and ${failed.length - 1} more)` : ""), true)
+        else setStatus(moved === 1 ? `Moved "${items[0].get_display_name()}" to the trash` : `Moved ${moved} items to the trash`)
+      })
+    }
+  }
+
+  // ---- clipboard ----
+  // Files go on the system clipboard the way file managers put them
+  // there, so copy and paste also work to and from other programs.
+
+  function copyFiles(items: Gio.FileInfo[], cut = false) {
+    const files = items.map(fileOf).filter((file) => file.get_path())
+    if (files.length === 0) return setStatus("Nothing selected that can be copied", true)
+    root.get_clipboard().set_content(filesContent(files, cut ? "cut" : "copy"))
+    setStatus(`${cut ? "Cut" : "Copied"} ${countOf(files.length)} · Ctrl+V pastes ${cut ? "(moves)" : "a copy"}`)
+  }
+
+  /** Pastes the files on the clipboard into the folder that is showing. */
+  function paste() {
+    const dir = Gio.File.new_for_uri(tab().uri).get_path()
+    if (!dir || tab().uri.startsWith("trash:")) return setStatus("Can't paste into this location", true)
+    const clipboard = root.get_clipboard()
+    const formats = clipboard.get_formats()
+    const mime = [COPIED_FILES, "text/uri-list"].find((m) => formats.contain_mime_type(m))
+    if (!mime) return setStatus("There are no files on the clipboard", true)
+    clipboard.read_async([mime], GLib.PRIORITY_DEFAULT, null, (_c, res) => {
       try {
-        file!.trash_finish(res)
-        setStatus(`Moved "${name}" to the trash`)
+        const [stream] = clipboard.read_finish(res)
+        const out = Gio.MemoryOutputStream.new_resizable()
+        const flags = Gio.OutputStreamSpliceFlags.CLOSE_SOURCE | Gio.OutputStreamSpliceFlags.CLOSE_TARGET
+        out.splice_async(stream!, flags, GLib.PRIORITY_DEFAULT, null, (_o, spliced) => {
+          try {
+            out.splice_finish(spliced)
+            const lines = new TextDecoder()
+              .decode(out.steal_as_bytes().toArray())
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter((line) => line && !line.startsWith("#"))
+            const cut = mime === COPIED_FILES && lines[0] === "cut"
+            if (mime === COPIED_FILES) lines.shift()
+            void pasteFiles(lines, cut, dir)
+          } catch (e) {
+            setStatus(messageOf(e), true)
+          }
+        })
       } catch (e) {
-        setStatus(String((e as Error).message ?? e), true)
+        setStatus(messageOf(e), true)
       }
     })
+  }
+
+  /** Copies (or, after a cut, moves) `uris` into `dir`; a name already taken there gets "(copy)" added. */
+  async function pasteFiles(uris: string[], cut: boolean, dir: string) {
+    if (uris.length === 0) return setStatus("There are no files on the clipboard", true)
+    setStatus(`${cut ? "Moving" : "Copying"} ${countOf(uris.length)}…`)
+    const failed: string[] = []
+    const arrived = new Set<string>()
+    for (const uri of uris) {
+      const source = Gio.File.new_for_uri(uri)
+      const path = source.get_path()
+      if (!path || !source.query_exists(null)) {
+        failed.push(`${source.get_basename() ?? uri} is no longer there`)
+        continue
+      }
+      // Cut and pasted where it already is: nothing to do.
+      if (cut && source.get_parent()?.get_path() === dir) continue
+      const folder = source.query_file_type(Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null) === Gio.FileType.DIRECTORY
+      const target = freePath(dir, source.get_basename()!, folder)
+      try {
+        // cp and mv rather than GIO: they handle whole folders, and moves across file systems.
+        await execAsync(cut ? ["mv", "--", path, target] : ["cp", "-a", "--", path, target])
+        arrived.add(Gio.File.new_for_path(target).get_uri())
+      } catch (e) {
+        failed.push(messageOf(e))
+      }
+    }
+    // What was cut has moved; pasting it again would find nothing.
+    const clipboard = root.get_clipboard()
+    if (cut && clipboard.is_local()) clipboard.set_content(null)
+    if (failed.length) setStatus(failed[0] + (failed.length > 1 ? ` (and ${failed.length - 1} more)` : ""), true)
+    else setStatus(`${cut ? "Moved" : "Pasted"} ${countOf(arrived.size)}`)
+    // Select what arrived, once the folder has noticed it.
+    if (arrived.size && Gio.File.new_for_uri(tab().uri).get_path() === dir) setTimeout(() => selectUris(arrived), 300)
   }
 
   function rename(info: Gio.FileInfo, name: string) {
@@ -574,11 +713,43 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
   function renderPreview() {
     const mine = ++previewGeneration
     stopAnimation()
-    const info = selected()
+    const items = selectedItems()
+    const info = items.length === 1 ? items[0] : null
     let child: Gtk.Widget | null
     while ((child = previewBox.get_first_child())) previewBox.remove(child)
 
     detached(() => {
+      if (items.length > 1) {
+        // Several selected: what they add up to, and what can be done with all of them.
+        const folders = items.filter(isDir).length
+        const size = items.filter((i) => !isDir(i)).reduce((sum, i) => sum + i.get_size(), 0)
+        previewBox.append(
+          (
+            <box orientation={Gtk.Orientation.VERTICAL} spacing={6} heightRequest={PREVIEW_VISUAL_HEIGHT} vexpand={false}>
+              <box vexpand />
+              <image iconName="edit-copy-symbolic" pixelSize={64} />
+              <label class="preview-name" label={`${items.length} items`} />
+              <label
+                class="dim small"
+                label={[
+                  folders > 0 ? `${folders} ${folders === 1 ? "folder" : "folders"}` : "",
+                  items.length > folders ? `${items.length - folders} ${items.length - folders === 1 ? "file" : "files"} · ${formatSize(size)}` : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              />
+              <box vexpand />
+            </box>
+          ) as Gtk.Widget,
+        )
+        const actions = (<box orientation={Gtk.Orientation.VERTICAL} spacing={2} class="preview-actions" />) as Gtk.Box
+        actions.append(action("Copy", "edit-copy-symbolic", () => copyFiles(items), "Ctrl+C"))
+        actions.append(action("Cut", "edit-cut-symbolic", () => copyFiles(items, true), "Ctrl+X"))
+        actions.append(action("Copy paths", "edit-copy-symbolic", () => copyPath(items), "Ctrl+Shift+C"))
+        actions.append(action("Move to trash", "user-trash-symbolic", () => trash(items), "Del"))
+        previewBox.append(actions)
+        return
+      }
       if (!info) {
         // Nothing selected: describe the folder itself.
         const folder = Gio.File.new_for_uri(tab().uri)
@@ -599,6 +770,9 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
             </box>
           ) as Gtk.Widget,
         )
+        const actions = (<box orientation={Gtk.Orientation.VERTICAL} spacing={2} class="preview-actions" />) as Gtk.Box
+        actions.append(action("Paste here", "edit-paste-symbolic", paste, "Ctrl+V"))
+        previewBox.append(actions)
         return
       }
 
@@ -688,9 +862,11 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
             actions.append(action(`Open with ${app.get_display_name()}`, "application-x-executable-symbolic", () => open(info, app))),
           )
       }
-      actions.append(action("Copy path", "edit-copy-symbolic", () => copyPath(info), "Ctrl+Shift+C"))
+      actions.append(action("Copy", "edit-copy-symbolic", () => copyFiles([info]), "Ctrl+C"))
+      actions.append(action("Cut", "edit-cut-symbolic", () => copyFiles([info], true), "Ctrl+X"))
+      actions.append(action("Copy path", "edit-copy-symbolic", () => copyPath([info]), "Ctrl+Shift+C"))
       actions.append(action("Rename", "document-edit-symbolic", () => startRename(), "F2"))
-      actions.append(action("Move to trash", "user-trash-symbolic", () => trash(info), "Del"))
+      actions.append(action("Move to trash", "user-trash-symbolic", () => trash([info]), "Del"))
       previewBox.append(actions)
     })
   }
@@ -732,27 +908,38 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     // menu steps aside for as long as the drag lasts (see PaneCtx.dragOut).
     const source = new Gtk.DragSource({ actions: Gdk.DragAction.COPY })
     let cancelled = false
+    let dragged: Gio.File[] = []
     source.connect("prepare", () => {
       const info = item.get_item() as Gio.FileInfo | null
-      // Only real files: other programs can't read trash: or remote URIs.
-      if (!info || !fileOf(info).get_path()) return null
+      if (!info) return null
       const file = fileOf(info)
-      const bytes = (text: string) => new GLib.Bytes(new TextEncoder().encode(text))
-      return Gdk.ContentProvider.new_union([
-        Gdk.ContentProvider.new_for_bytes("text/uri-list", bytes(file.get_uri() + "\r\n")),
-        Gdk.ContentProvider.new_for_bytes("text/plain;charset=utf-8", bytes(file.get_path()!)),
-      ])
+      // A drag that starts on one of several selected rows takes them all.
+      // Going by the selection at the press, not now: the press itself may
+      // already have narrowed the selection to this row.
+      const together = pressed.length > 1 && pressed.some((f) => f.equal(file))
+      // Only real files: other programs can't read trash: or remote URIs.
+      dragged = (together ? pressed : [file]).filter((f) => f.get_path())
+      return dragged.length ? filesContent(dragged) : null
     })
     source.connect("drag-begin", (_s, drag) => {
       cancelled = false
       const info = item.get_item() as Gio.FileInfo
-      selection.set_selected(item.get_position())
+      selectUris(new Set(dragged.map((f) => f.get_uri())))
+      const many = dragged.length > 1
       const chip = detached(
         () =>
           (
             <box class="drag-chip" spacing={8}>
-              <image gicon={info.get_symbolic_icon() ?? Gio.ThemedIcon.new("text-x-generic-symbolic")} pixelSize={18} />
-              <label label={info.get_display_name()} ellipsize={Pango.EllipsizeMode.MIDDLE} maxWidthChars={32} />
+              {many ? (
+                <image iconName="edit-copy-symbolic" pixelSize={18} />
+              ) : (
+                <image gicon={info.get_symbolic_icon() ?? Gio.ThemedIcon.new("text-x-generic-symbolic")} pixelSize={18} />
+              )}
+              <label
+                label={many ? `${dragged.length} items` : info.get_display_name()}
+                ellipsize={Pango.EllipsizeMode.MIDDLE}
+                maxWidthChars={32}
+              />
             </box>
           ) as Gtk.Widget,
       )
@@ -888,6 +1075,8 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
           <label class="dim" label="open" />
           <Key label="Backspace" />
           <label class="dim" label="up" />
+          <Key label="Ctrl+C / X / V" />
+          <label class="dim" label="copy, cut, paste" />
           <Key label="Ctrl+H" />
           <label class="dim" label="hidden" />
           <Key label="Drag" />
@@ -907,10 +1096,19 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     </box>
   ) as Gtk.Box
 
-  selection.connect("notify::selected-item", () => {
+  selection.connect("selection-changed", () => {
     renameEntry = null
     renderPreview()
+    updateStatus()
   })
+  // Runs before the list's own handling of the press, which may change the selection.
+  // (A plain event controller, which only watches: it takes no part in deciding who gets the click.)
+  const press = new Gtk.EventControllerLegacy({ propagationPhase: Gtk.PropagationPhase.CAPTURE })
+  press.connect("event", (_c, event: Gdk.Event) => {
+    if (event.get_event_type() === Gdk.EventType.BUTTON_PRESS) pressed = selectedItems().map(fileOf)
+    return false
+  })
+  listView.add_controller(press)
   selection.connect("items-changed", updateStatus)
   directory.connect("notify::loading", updateStatus)
   directory.connect("notify::error", updateStatus)
@@ -973,7 +1171,8 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
       }
       return false
     },
-    // go <path> | select <name> | sort <key> | favorite | newtab | closetab | hidden
+    // go <path> | select <name> | also <name> | selection | copy | cut | paste | trash
+    // | sort <key> | favorite | newtab | closetab | hidden
     debug([op, ...rest]) {
       const arg = rest.join(" ")
       if (op === "go") goToTyped(arg)
@@ -984,14 +1183,26 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
       else if (op === "hidden") {
         showHidden = !showHidden
         filter.changed(Gtk.FilterChange.DIFFERENT)
-      } else if (op === "select") {
+      } else if (op === "select" || op === "also") {
+        // select replaces the selection, also extends it (as Ctrl-click would).
         for (let i = 0; i < selection.get_n_items(); i++) {
           if ((selection.get_item(i) as Gio.FileInfo).get_display_name() === arg) {
-            selection.set_selected(i)
+            selection.select_item(i, op === "select")
             return "selected"
           }
         }
         return "not found"
+      } else if (op === "selection") {
+        return JSON.stringify(selectedItems().map((i) => i.get_display_name()))
+      } else if (op === "copy" || op === "cut") {
+        copyFiles(selectedItems(), op === "cut")
+        return status.label
+      } else if (op === "paste") {
+        paste()
+        return "pasting"
+      } else if (op === "trash") {
+        trash(selectedItems())
+        return "trashing"
       } else return "unknown files op"
       return `${tabs.length} tabs, active ${active}: ${displayPath(tab().uri)}, ${selection.get_n_items()} items`
     },
@@ -999,7 +1210,8 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
       const ctrl = (mods & Gdk.ModifierType.CONTROL_MASK) !== 0
       const alt = (mods & Gdk.ModifierType.ALT_MASK) !== 0
       const shift = (mods & Gdk.ModifierType.SHIFT_MASK) !== 0
-      const info = selected()
+      const items = selectedItems()
+      const info = items.length === 1 ? items[0] : null
       if (ctrl && !alt) {
         switch (Gdk.keyval_to_lower(keyval)) {
           case Gdk.KEY_t:
@@ -1020,10 +1232,20 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
             updateStatus()
             return true
           case Gdk.KEY_c:
-            if (shift && info) {
-              copyPath(info)
+            if (shift && items.length) {
+              copyPath(items)
               return true
             }
+          // Plain Ctrl+C / X / V belong to a text field while one has focus.
+          // falls through
+          case Gdk.KEY_x:
+          case Gdk.KEY_v: {
+            if (shift || inText()) return false
+            const key = Gdk.keyval_to_lower(keyval)
+            if (key === Gdk.KEY_v) paste()
+            else if (items.length) copyFiles(items, key === Gdk.KEY_x)
+            return true
+          }
         }
         return false
       }
@@ -1038,7 +1260,7 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
       if (inText()) return false
       if (keyval === Gdk.KEY_BackSpace) goUp()
       else if (keyval === Gdk.KEY_F2 && info) startRename()
-      else if (keyval === Gdk.KEY_Delete && info) trash(info)
+      else if (keyval === Gdk.KEY_Delete && items.length) trash(items)
       else return false
       return true
     },
