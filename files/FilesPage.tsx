@@ -19,6 +19,7 @@ const ATTRIBUTES = [
   "standard::content-type",
   "standard::is-hidden",
   "time::modified",
+  "time::created",
 ].join(",")
 /** Largest file that is read to show a text preview. */
 const TEXT_PREVIEW_MAX = 512 * 1024
@@ -30,7 +31,9 @@ const IMAGE_PREVIEW_MAX = 30 * 1024 * 1024
 const TEXT_TYPES = /^(text\/|application\/(json|javascript|xml|x-shellscript|toml|x-yaml|x-desktop|sql))/
 
 type Tab = { uri: string; back: string[]; forward: string[] }
-type Place = { label: string; icon: string; uri: string }
+type Place = { label: string; icon: string; uri: string; favorite?: boolean }
+export type SortKey = "name" | "size" | "modified" | "created"
+type Sort = { key: SortKey; descending: boolean }
 
 const homeUri = () => Gio.File.new_for_path(GLib.get_home_dir()).get_uri()
 
@@ -46,8 +49,14 @@ function formatSize(bytes: number): string {
   return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`
 }
 
-function formatTime(info: Gio.FileInfo): string {
-  const t = info.get_modification_date_time()?.to_local()
+/** Seconds since the epoch for the item's modified or created time; 0 if unknown. */
+function timeOf(info: Gio.FileInfo, created: boolean): number {
+  const t = created ? info.get_creation_date_time() : info.get_modification_date_time()
+  return t ? t.to_unix() : 0
+}
+
+function formatTime(info: Gio.FileInfo, created = false): string {
+  const t = (created ? info.get_creation_date_time() : info.get_modification_date_time())?.to_local()
   return t ? (t.format("%Y-%m-%d %H:%M") ?? "") : ""
 }
 
@@ -69,8 +78,51 @@ function tabTitle(uri: string): string {
   return file.get_basename() ?? uri
 }
 
-function places(): Place[] {
-  const list: Place[] = [{ label: "Home", icon: "user-home-symbolic", uri: homeUri() }]
+// Favourites are GTK's own bookmarks file, so they are the same list the
+// GTK file chooser and other file managers show, in both directions.
+const BOOKMARKS_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), "gtk-3.0"])
+const BOOKMARKS = GLib.build_filenamev([BOOKMARKS_DIR, "bookmarks"])
+
+/** Lines of the bookmarks file: a URI, optionally followed by a label. */
+function readFavorites(): { uri: string; label: string }[] {
+  try {
+    const [ok, bytes] = GLib.file_get_contents(BOOKMARKS)
+    if (!ok) return []
+    return new TextDecoder()
+      .decode(bytes)
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0)
+      .map((line) => {
+        const space = line.indexOf(" ")
+        return space < 0 ? { uri: line, label: "" } : { uri: line.slice(0, space), label: line.slice(space + 1) }
+      })
+  } catch {
+    return []
+  }
+}
+
+function writeFavorites(list: { uri: string; label: string }[]) {
+  const file = Gio.File.new_for_path(BOOKMARKS)
+  if (list.length === 0) {
+    // GIO refuses to write zero bytes; no bookmarks is simply no file.
+    if (file.query_exists(null)) file.delete(null)
+    return
+  }
+  GLib.mkdir_with_parents(BOOKMARKS_DIR, 0o755)
+  const text = list.map((f) => (f.label ? `${f.uri} ${f.label}` : f.uri)).join("\n")
+  file.replace_contents(
+    new TextEncoder().encode(text + "\n"),
+    null,
+    false,
+    Gio.FileCreateFlags.REPLACE_DESTINATION,
+    null,
+  )
+}
+
+/** The fixed places: home, the XDG folders that exist, the file system and the trash. */
+function fixedPlaces(): { top: Place[]; bottom: Place[] } {
+  const top: Place[] = [{ label: "Home", icon: "user-home-symbolic", uri: homeUri() }]
   const special: [GLib.UserDirectory, string, string][] = [
     [GLib.UserDirectory.DIRECTORY_DESKTOP, "Desktop", "user-desktop-symbolic"],
     [GLib.UserDirectory.DIRECTORY_DOCUMENTS, "Documents", "folder-documents-symbolic"],
@@ -82,25 +134,15 @@ function places(): Place[] {
   for (const [dir, label, icon] of special) {
     const path = GLib.get_user_special_dir(dir)
     if (path && path !== GLib.get_home_dir() && GLib.file_test(path, GLib.FileTest.IS_DIR))
-      list.push({ label, icon, uri: Gio.File.new_for_path(path).get_uri() })
+      top.push({ label, icon, uri: Gio.File.new_for_path(path).get_uri() })
   }
-  // Bookmarks shared with GTK file choosers and other file managers.
-  for (const dir of ["gtk-3.0", "gtk-4.0"]) {
-    try {
-      const [ok, bytes] = GLib.file_get_contents(GLib.build_filenamev([GLib.get_user_config_dir(), dir, "bookmarks"]))
-      if (!ok) continue
-      for (const line of new TextDecoder().decode(bytes).split("\n")) {
-        const [uri, ...name] = line.trim().split(" ")
-        if (!uri || list.some((p) => p.uri === uri)) continue
-        list.push({ label: name.join(" ") || tabTitle(uri), icon: "folder-symbolic", uri })
-      }
-    } catch {
-      // no bookmarks file
-    }
+  return {
+    top,
+    bottom: [
+      { label: "File system", icon: "drive-harddisk-symbolic", uri: "file:///" },
+      { label: "Trash", icon: "user-trash-symbolic", uri: "trash:///" },
+    ],
   }
-  list.push({ label: "File system", icon: "drive-harddisk-symbolic", uri: "file:///" })
-  list.push({ label: "Trash", icon: "user-trash-symbolic", uri: "trash:///" })
-  return list
 }
 
 let serial = 0
@@ -127,7 +169,13 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
   if (tabs.length === 0) tabs = [{ uri: homeUri(), back: [], forward: [] }]
   let active = Math.min(Math.max(saved?.active ?? 0, 0), tabs.length - 1)
   const tab = () => tabs[active]
-  const persist = () => updateState({ files: { tabs: tabs.map((t) => t.uri), active } })
+  const sort: Sort = {
+    key: (["name", "size", "modified", "created"] as const).includes(saved?.sort?.key as SortKey)
+      ? (saved!.sort!.key as SortKey)
+      : "name",
+    descending: saved?.sort?.descending === true,
+  }
+  const persist = () => updateState({ files: { tabs: tabs.map((t) => t.uri), active, sort: { ...sort } } })
 
   // ---- model: directory -> filter -> sort -> selection ----
   const directory = new Gtk.DirectoryList({ attributes: ATTRIBUTES, monitored: true })
@@ -139,9 +187,16 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
   const sorter = Gtk.CustomSorter.new((a, b) => {
     const x = a as unknown as Gio.FileInfo
     const y = b as unknown as Gio.FileInfo
-    // Folders first, then by name the way a person would order them.
+    // Folders always come first; the chosen order applies within each group.
     if (isDir(x) !== isDir(y)) return isDir(x) ? -1 : 1
-    return GLib.utf8_collate(x.get_display_name().toLowerCase(), y.get_display_name().toLowerCase())
+    // Names the way a person would order them; also the tie-breaker.
+    const byName = GLib.utf8_collate(x.get_display_name().toLowerCase(), y.get_display_name().toLowerCase())
+    let order = 0
+    if (sort.key === "size") order = x.get_size() - y.get_size()
+    else if (sort.key === "modified") order = timeOf(x, false) - timeOf(y, false)
+    else if (sort.key === "created") order = timeOf(x, true) - timeOf(y, true)
+    if (order === 0) return sort.key === "name" && sort.descending ? -byName : byName
+    return sort.descending ? -order : order
   })
   const selection = new Gtk.SingleSelection({
     model: new Gtk.SortListModel({ model: new Gtk.FilterListModel({ model: directory, filter }), sorter }),
@@ -164,7 +219,117 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
   let renameEntry: Gtk.Entry | null = null
   /** Guards against a slow preview load landing after a newer selection. */
   let previewGeneration = 0
+  let favoriteToggle: Gtk.Button
   const placeButtons = new Map<string, Gtk.Button>()
+  const sortButtons = new Map<SortKey, Gtk.Button>()
+  const SORT_LABELS: Record<SortKey, string> = { name: "NAME", size: "SIZE", modified: "MODIFIED", created: "CREATED" }
+
+  // ---- sorting ----
+
+  function paintSort() {
+    for (const [key, button] of sortButtons) {
+      const on = key === sort.key
+      button.label = SORT_LABELS[key] + (on ? (sort.descending ? " ↓" : " ↑") : "")
+      if (on) button.add_css_class("active")
+      else button.remove_css_class("active")
+    }
+  }
+
+  /** Sorts by `key`; choosing the current key again reverses the order. */
+  function sortBy(key: SortKey) {
+    const dateColumnChanged = (key === "created") !== (sort.key === "created")
+    if (key === sort.key) sort.descending = !sort.descending
+    else {
+      sort.key = key
+      // Names read best A to Z; sizes and dates are usually wanted largest / newest first.
+      sort.descending = key !== "name"
+    }
+    sorter.changed(Gtk.SorterChange.DIFFERENT)
+    // The date column shows whichever date is being sorted by; rows only
+    // re-read it when they are bound again.
+    if (dateColumnChanged) {
+      listView.set_factory(null)
+      listView.set_factory(factory)
+    }
+    paintSort()
+    persist()
+  }
+
+  // ---- places and favourites ----
+
+  const isFavorite = (uri: string) => readFavorites().some((f) => f.uri === uri)
+
+  function toggleFavorite(uri: string) {
+    const list = readFavorites()
+    const fixed = fixedPlaces()
+    try {
+      if (list.some((f) => f.uri === uri)) {
+        writeFavorites(list.filter((f) => f.uri !== uri))
+        setStatus(`Removed "${tabTitle(uri)}" from places`)
+      } else if ([...fixed.top, ...fixed.bottom].some((p) => p.uri === uri)) {
+        setStatus(`"${tabTitle(uri)}" is already in places`)
+      } else {
+        writeFavorites([...list, { uri, label: "" }])
+        setStatus(`Added "${tabTitle(uri)}" to places`)
+      }
+    } catch (e) {
+      setStatus(String((e as Error).message ?? e), true)
+    }
+    renderPlaces()
+    renderPreview()
+  }
+
+  function paintPlaces() {
+    const { uri } = tab()
+    for (const [placeUri, button] of placeButtons) {
+      if (placeUri === uri) button.add_css_class("selected")
+      else button.remove_css_class("selected")
+    }
+    const favorite = isFavorite(uri)
+    favoriteToggle.iconName = favorite ? "starred-symbolic" : "non-starred-symbolic"
+    favoriteToggle.tooltipText = favorite ? "Remove this folder from places (Ctrl+D)" : "Add this folder to places (Ctrl+D)"
+  }
+
+  function renderPlaces() {
+    let child: Gtk.Widget | null
+    while ((child = placesBox.get_first_child())) placesBox.remove(child)
+    placeButtons.clear()
+    const fixed = fixedPlaces()
+    const known = new Set([...fixed.top, ...fixed.bottom].map((p) => p.uri))
+    const favorites: Place[] = readFavorites()
+      .filter((f) => !known.has(f.uri))
+      .map((f) => ({ label: f.label || tabTitle(f.uri), icon: "folder-symbolic", uri: f.uri, favorite: true }))
+
+    const row = (place: Place) =>
+      (
+        <box>
+          <button class="row" hexpand $={(self) => placeButtons.set(place.uri, self)} onClicked={() => navigate(place.uri)}>
+            <box spacing={10}>
+              <image iconName={place.icon} pixelSize={18} />
+              <label label={place.label} xalign={0} hexpand ellipsize={3} tooltipText={displayPath(place.uri)} />
+            </box>
+          </button>
+          {place.favorite && (
+            <button class="icon-btn" tooltipText="Remove from places" valign={Gtk.Align.CENTER} onClicked={() => toggleFavorite(place.uri)}>
+              <image iconName="window-close-symbolic" pixelSize={12} />
+            </button>
+          )}
+        </box>
+      ) as Gtk.Widget
+
+    detached(() => {
+      fixed.top.forEach((p) => placesBox.append(row(p)))
+      placesBox.append((<label class="section spaced places-heading" label="FAVOURITES" xalign={0} />) as Gtk.Widget)
+      if (favorites.length === 0)
+        placesBox.append(
+          (<label class="dim small places-hint" label="Star a folder to keep it here" xalign={0} wrap />) as Gtk.Widget,
+        )
+      favorites.forEach((p) => placesBox.append(row(p)))
+      placesBox.append((<label class="section spaced places-heading" label="DEVICES" xalign={0} />) as Gtk.Widget)
+      fixed.bottom.forEach((p) => placesBox.append(row(p)))
+    })
+    paintPlaces()
+  }
 
   function setStatus(text: string, error = false) {
     status.label = text
@@ -196,10 +361,7 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     pathEntry.text = displayPath(uri)
     backBtn.sensitive = tab().back.length > 0
     forwardBtn.sensitive = tab().forward.length > 0
-    for (const [placeUri, button] of placeButtons) {
-      if (placeUri === uri) button.add_css_class("selected")
-      else button.remove_css_class("selected")
-    }
+    paintPlaces()
     renderTabs()
     renderPreview()
     updateStatus()
@@ -450,13 +612,27 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
       const kind = dir ? "Folder" : Gio.content_type_get_description(type) || type
       const meta = (<label class="dim small" xalign={0} useMarkup wrap />) as Gtk.Label
       meta.set_markup(
-        timeMarkup(GLib.markup_escape_text(`${kind}${dir ? "" : " · " + formatSize(size)}\n${formatTime(info)}`, -1)),
+        timeMarkup(GLib.markup_escape_text(`${kind}${dir ? "" : " · " + formatSize(size)}\nModified ${formatTime(info)}` +
+              (formatTime(info, true) ? `\nCreated ${formatTime(info, true)}` : ""),
+            -1,
+          ),
+        ),
       )
       previewBox.append(meta)
 
       const actions = (<box orientation={Gtk.Orientation.VERTICAL} spacing={2} class="preview-actions" />) as Gtk.Box
       actions.append(action(dir ? "Open folder" : "Open", "document-open-symbolic", () => open(info), "Enter"))
-      if (dir) actions.append(action("Open in new tab", "tab-new-symbolic", () => newTab(file.get_uri())))
+      if (dir) {
+        actions.append(action("Open in new tab", "tab-new-symbolic", () => newTab(file.get_uri())))
+        const favorite = isFavorite(file.get_uri())
+        actions.append(
+          action(
+            favorite ? "Remove from places" : "Add to places",
+            favorite ? "starred-symbolic" : "non-starred-symbolic",
+            () => toggleFavorite(file.get_uri()),
+          ),
+        )
+      }
       else {
         // Other applications that say they handle this type.
         const fallback = Gio.AppInfo.get_default_for_type(type, false)
@@ -520,7 +696,7 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     else icon.set_from_icon_name("text-x-generic-symbolic")
     name.label = info.get_display_name()
     size.label = isDir(info) ? "" : formatSize(info.get_size())
-    time.set_markup(timeMarkup(formatTime(info)))
+    time.set_markup(timeMarkup(formatTime(info, sort.key === "created")))
   })
 
   root = (
@@ -530,18 +706,15 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
       <box name={names[0]} class="pane" orientation={Gtk.Orientation.VERTICAL} widthRequest={PLACES_WIDTH} hexpand={false}>
         <box class="pane-header">
           <label label="places" xalign={0} hexpand />
+          <button
+            class="icon-btn"
+            iconName="non-starred-symbolic"
+            $={(self) => (favoriteToggle = self)}
+            onClicked={() => toggleFavorite(tab().uri)}
+          />
         </box>
         <scrolledwindow vexpand hscrollbarPolicy={Gtk.PolicyType.NEVER}>
-          <box class="list" orientation={Gtk.Orientation.VERTICAL} spacing={2} $={(self) => (placesBox = self)}>
-            {places().map((place) => (
-              <button class="row" $={(self) => placeButtons.set(place.uri, self)} onClicked={() => navigate(place.uri)}>
-                <box spacing={10}>
-                  <image iconName={place.icon} pixelSize={18} />
-                  <label label={place.label} xalign={0} hexpand ellipsize={3} />
-                </box>
-              </button>
-            ))}
-          </box>
+          <box class="list" orientation={Gtk.Orientation.VERTICAL} spacing={2} $={(self) => (placesBox = self)} />
         </scrolledwindow>
       </box>
 
@@ -593,9 +766,19 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
           />
         </box>
         <box class="file-columns" spacing={12}>
-          <label class="section" label="NAME" xalign={0} hexpand />
-          <label class="section file-size" label="SIZE" xalign={1} />
-          <label class="section file-time" label="MODIFIED" xalign={1} />
+          {/* Click a heading to sort by it; click it again to reverse. */}
+          <box hexpand>
+            <button class="sort-btn" tooltipText="Sort by name" $={(self) => sortButtons.set("name", self)} onClicked={() => sortBy("name")} />
+          </box>
+          <box class="file-size" hexpand={false}>
+            <box hexpand />
+            <button class="sort-btn" tooltipText="Sort by size" $={(self) => sortButtons.set("size", self)} onClicked={() => sortBy("size")} />
+          </box>
+          <box class="file-time" spacing={14} hexpand={false}>
+            <box hexpand />
+            <button class="sort-btn" tooltipText="Sort by date modified" $={(self) => sortButtons.set("modified", self)} onClicked={() => sortBy("modified")} />
+            <button class="sort-btn" tooltipText="Sort by date created" $={(self) => sortButtons.set("created", self)} onClicked={() => sortBy("created")} />
+          </box>
         </box>
         <scrolledwindow vexpand hscrollbarPolicy={Gtk.PolicyType.NEVER}>
           <Gtk.ListView
@@ -640,6 +823,8 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
   directory.connect("notify::loading", updateStatus)
   directory.connect("notify::error", updateStatus)
 
+  renderPlaces()
+  paintSort()
   load()
 
   const inText = () => {
@@ -696,10 +881,12 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
       }
       return false
     },
-    // go <path> | select <name> | newtab | closetab | hidden
+    // go <path> | select <name> | sort <key> | favorite | newtab | closetab | hidden
     debug([op, ...rest]) {
       const arg = rest.join(" ")
       if (op === "go") goToTyped(arg)
+      else if (op === "sort") sortBy(arg as SortKey)
+      else if (op === "favorite") toggleFavorite(tab().uri)
       else if (op === "newtab") newTab()
       else if (op === "closetab") closeTab()
       else if (op === "hidden") {
@@ -731,6 +918,9 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
             return true
           case Gdk.KEY_l:
             pathEntry.grab_focus()
+            return true
+          case Gdk.KEY_d:
+            toggleFavorite(tab().uri)
             return true
           case Gdk.KEY_h:
             showHidden = !showHidden

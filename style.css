@@ -771,7 +771,7 @@ button.btn:hover {
 }
 
 .file-time {
-  min-width: 150px;
+  min-width: 200px;
 }
 
 listview.file-list {
@@ -828,4 +828,26 @@ listview.file-list:focus-within > row:focus-visible {
 
 .preview-actions {
   margin-top: 4px;
+}
+
+.sort-btn {
+  padding: 2px 0;
+}
+
+.sort-btn label {
+  font-size: 12px;
+  color: @dim;
+}
+
+.sort-btn:hover label,
+.sort-btn.active label {
+  color: @hi;
+}
+
+.places-heading {
+  padding: 0 10px;
+}
+
+.places-hint {
+  padding: 2px 10px 4px 10px;
 }

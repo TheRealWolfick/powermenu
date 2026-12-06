@@ -2,6 +2,7 @@ import { Gtk, Gdk } from "ags/gtk4"
 import GObject from "gi://GObject?version=2.0"
 import { Key } from "../panes/Pane"
 import { PANES } from "../panes/registry"
+import { SURFACES, type Surface } from "../theme/theme"
 
 /** Icons offered for pages. */
 export const PAGE_ICONS = [
@@ -154,6 +155,10 @@ export type ToolbarHooks = {
   reset(): void
   setOpacity(value: number): void
   setGap(value: number): void
+  /** Background for the page being edited. */
+  setSurface(surface: Surface): void
+  /** Use the current page's background on every page. */
+  surfaceForAll(): void
 }
 
 /** Bottom-left controls in configure mode. */
@@ -163,6 +168,7 @@ export function createToolbar(hooks: ToolbarHooks) {
   let gap: Gtk.Scale
   let gapLabel: Gtk.Label
   let warning: Gtk.Label
+  const surfaceButtons = new Map<Surface, Gtk.Button>()
 
   const widget = (
     <box class="toolbar" spacing={10} visible={false}>
@@ -211,6 +217,19 @@ export function createToolbar(hooks: ToolbarHooks) {
         />
         <label class="dim small value" xalign={1} $={(self) => (gapLabel = self)} />
       </box>
+      <box class="btn" spacing={10}>
+        <label label="background" />
+        {SURFACES.map((surface) => (
+          <button
+            class="text-btn"
+            label={surface}
+            tooltipText={`Use the ${surface} background on this page`}
+            $={(self) => surfaceButtons.set(surface, self)}
+            onClicked={() => hooks.setSurface(surface)}
+          />
+        ))}
+        <button class="text-btn" label="→ all pages" tooltipText="Use this page's background on every page" onClicked={hooks.surfaceForAll} />
+      </box>
       <label class="warning" $={(self) => (warning = self)} />
     </box>
   ) as Gtk.Box
@@ -223,6 +242,12 @@ export function createToolbar(hooks: ToolbarHooks) {
       opacityLabel.label = `${Math.round(opacityValue * 100)}%`
       gap.set_value(gapValue)
       gapLabel.label = `${gapValue} px`
+    },
+    setSurface(current: Surface) {
+      for (const [surface, button] of surfaceButtons) {
+        if (surface === current) button.add_css_class("active")
+        else button.remove_css_class("active")
+      }
     },
     setWarnings(count: number) {
       warning.label = count === 0 ? "" : count === 1 ? "1 pane below its recommended size" : `${count} panes below their recommended size`

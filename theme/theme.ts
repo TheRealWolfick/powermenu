@@ -13,8 +13,22 @@ import { blend, currentAccent, highlightOf, onAccentChange, type Rgb } from "./a
 //    panes read as one sheet of glass cut into tiles rather than each
 //    having its own bulb.
 
+/**
+ * How a pane's background is painted, from most to least see-through:
+ *
+ *  - glass:   translucent (the configured opacity) over blur, frost grain
+ *             and the full lamp glow. The wallpaper tints everything.
+ *  - frosted: nearly opaque, same grain, a dimmer lamp. Keeps the glass
+ *             character but the wallpaper barely shows.
+ *  - matte:   fully opaque and smooth — no grain, no blur showing through —
+ *             with only a faint wash of the accent. Easiest to read.
+ *  - flat:    fully opaque, one plain colour, no lamp at all.
+ */
+export type Surface = "glass" | "frosted" | "matte" | "flat"
+export const SURFACES: Surface[] = ["glass", "frosted", "matte", "flat"]
+
 /** A pane's position inside the band, keyed by its widget name. */
-export type LampTarget = { name: string; x: number; y: number }
+export type LampTarget = { name: string; x: number; y: number; surface?: Surface }
 
 const PANE_BASE: Rgb = [19, 16, 25]
 const EDGE_BASE: Rgb = [11, 9, 16]
@@ -29,14 +43,23 @@ function render() {
   const hi = highlightOf(accent)
   const edge = blend(EDGE_BASE, accent, 0.3)
   const frost = `url("file://${SRC}/assets/frost.png")`
+  const pane = PANE_BASE.join(",")
   const lamp = targets
-    .map(
-      ({ name, x, y }) => `#${name} {
-  background-repeat: repeat, no-repeat;
-  background-image: ${frost}, radial-gradient(circle ${focal.radius}px at ${Math.round(focal.x - x)}px ${Math.round(focal.y - y)}px,
-    alpha(@accent, 0.24), alpha(@accent, 0.08) 42%, alpha(@accent, 0));
-}`,
-    )
+    .map(({ name, x, y, surface = "glass" }) => {
+      const at = `circle ${focal.radius}px at ${Math.round(focal.x - x)}px ${Math.round(focal.y - y)}px`
+      const glow = (core: number, mid: number) =>
+        `radial-gradient(${at}, alpha(@accent, ${core}), alpha(@accent, ${mid}) 42%, alpha(@accent, 0))`
+      switch (surface) {
+        case "flat":
+          return `#${name} { background-color: rgb(${pane}); background-image: none; }`
+        case "matte":
+          return `#${name} { background-color: rgb(${pane}); background-repeat: no-repeat; background-image: ${glow(0.1, 0.035)}; }`
+        case "frosted":
+          return `#${name} { background-color: rgba(${pane}, ${Math.max(opacity, 0.96)}); background-repeat: repeat, no-repeat; background-image: ${frost}, ${glow(0.15, 0.05)}; }`
+        default:
+          return `#${name} { background-color: rgba(${pane}, ${opacity}); background-repeat: repeat, no-repeat; background-image: ${frost}, ${glow(0.24, 0.08)}; }`
+      }
+    })
     .join("\n")
   const css = `@define-color accent rgb(${accent.join(",")});
 @define-color hi rgb(${hi.join(",")});

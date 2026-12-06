@@ -26,6 +26,7 @@ export function defaultLayout(): Layout {
     version: 1,
     opacity: 0.88,
     gap: 10,
+    surface: "glass",
     pages: [
       { id: "home", name: "Home", icon: "view-grid-symbolic", kind: "widgets", builtin: true, tree: defaultHomeTree() },
       { id: "files", name: "Files", icon: "folder-symbolic", kind: "files", builtin: true },

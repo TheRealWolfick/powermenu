@@ -2,6 +2,7 @@ import Gio from "gi://Gio?version=2.0"
 import GLib from "gi://GLib?version=2.0"
 import { normalize, type Node } from "./tree"
 import { defaultHomeTree, defaultLayout } from "./defaults"
+import { SURFACES, type Surface } from "../theme/theme"
 
 export type Page = {
   id: string
@@ -11,13 +12,33 @@ export type Page = {
   /** Built-in pages can be moved but not removed. */
   builtin?: boolean
   tree?: Node
+  /** Pane background for this page; unset = the layout's default. */
+  surface?: Surface
 }
 
-export type Layout = { version: 1; opacity: number; gap: number; pages: Page[] }
+export type Layout = {
+  version: 1
+  opacity: number
+  gap: number
+  /** Default pane background (see theme.ts); pages may override it. */
+  surface: Surface
+  pages: Page[]
+}
+
+const surfaceOf = (v: unknown): Surface | undefined => (SURFACES.includes(v as Surface) ? (v as Surface) : undefined)
+
+/**
+ * The background a page is drawn with. A Files page that hasn't been
+ * given one defaults to matte: long lists of names read better on a
+ * smooth, opaque surface than through textured glass.
+ */
+export function pageSurface(layout: Layout, page: Page): Surface {
+  return page.surface ?? (page.kind === "files" ? "matte" : layout.surface)
+}
 export type State = {
   lastPage?: string
   /** Open tabs of the Files page, as URIs, and which one is in front. */
-  files?: { tabs: string[]; active: number }
+  files?: { tabs: string[]; active: number; sort?: { key: string; descending: boolean } }
 }
 
 const CONFIG_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), "wufufu"])
@@ -64,11 +85,18 @@ function validate(raw: unknown): Layout {
       kind,
       builtin: p.builtin === true || undefined,
       tree: kind === "widgets" ? (normalize(p.tree) ?? undefined) : undefined,
+      surface: surfaceOf(p.surface),
     })
   }
   // Built-in pages always exist, even if a hand edit dropped them.
   for (const b of d.pages) if (!ids.has(b.id)) pages.push(b)
-  return { version: 1, opacity: num(r.opacity, d.opacity, 0.5, 1), gap: num(r.gap, d.gap, 0, 24), pages }
+  return {
+    version: 1,
+    opacity: num(r.opacity, d.opacity, 0.5, 1),
+    gap: num(r.gap, d.gap, 0, 24),
+    surface: surfaceOf(r.surface) ?? d.surface,
+    pages,
+  }
 }
 
 /**
