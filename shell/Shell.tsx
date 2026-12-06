@@ -5,8 +5,6 @@ import {
   defaultHomeTree,
   getState,
   loadLayout,
-  pageSurface,
-  pageTexture,
   saveLayout,
   updateState,
   type Layout,
@@ -86,10 +84,8 @@ export function createShell() {
   function updateLamp() {
     if (!pages.length) return
     const offset = RAIL_WIDTH + layout.gap
-    const surface = pageSurface(layout, current().page)
-    const texture = pageTexture(layout, current().page)
+    const { surface, texture } = layout
     setLampTargets([
-      // The rail belongs to whichever page is showing, so it matches it.
       { name: "rail", x: 0, y: 0, surface, texture },
       // The shelf sits above the band, so its lamp position is negative.
       // Always plain: it is a tool, and its small text has to stay readable
@@ -98,11 +94,7 @@ export function createShell() {
       // Every page, not just the one showing: during a page transition both
       // are on screen, and a page whose panes had just lost their background
       // rule would visibly change mid-slide.
-      ...pages.flatMap((p) => {
-        const s = pageSurface(layout, p.page)
-        const t = pageTexture(layout, p.page)
-        return p.lampTargets().map((target) => ({ ...target, x: target.x + offset, surface: s, texture: t }))
-      }),
+      ...pages.flatMap((p) => p.lampTargets().map((t) => ({ ...t, x: t.x + offset, surface, texture }))),
     ])
   }
 
@@ -117,7 +109,7 @@ export function createShell() {
       placed: current().widgets(),
     })
     toolbar.setWarnings(current().warnings())
-    toolbar.setSurface(pageSurface(layout, page), pageTexture(layout, page))
+    toolbar.setSurface(layout.surface, layout.texture)
   }
 
   /** Runs after any page relayouts itself. */
@@ -390,22 +382,11 @@ export function createShell() {
       layoutPages()
     },
     setSurface(surface: Surface) {
-      current().page.surface = surface
+      layout.surface = surface
       pageChanged()
     },
     setTexture(texture: Texture) {
-      current().page.texture = texture
-      pageChanged()
-    },
-    surfaceForAll() {
-      // Copies the current page's background and texture to every page.
-      const surface = pageSurface(layout, current().page)
-      const texture = pageTexture(layout, current().page)
-      layout.surface = surface
-      for (const p of layout.pages) {
-        p.surface = surface
-        p.texture = texture
-      }
+      layout.texture = texture
       pageChanged()
     },
   })
@@ -657,11 +638,11 @@ export function createShell() {
         case "drag":
           return String(p.dragBoundary(Number(a), Number(b)))
         case "texture":
-          current().page.texture = a as Texture
+          layout.texture = a as Texture
           pageChanged()
           break
         case "surface":
-          current().page.surface = a as Surface
+          layout.surface = a as Surface
           pageChanged()
           break
         case "newpage":

@@ -12,38 +12,22 @@ export type Page = {
   /** Built-in pages can be moved but not removed. */
   builtin?: boolean
   tree?: Node
-  /** Pane background for this page; unset = the layout's default. */
-  surface?: Surface
-  /** Grain over this page's panes; unset = whatever suits its surface. */
-  texture?: Texture
 }
 
 export type Layout = {
   version: 1
   opacity: number
   gap: number
-  /** Default pane background (see theme.ts); pages may override it. */
+  /** Pane background, the same on every page (see theme.ts). */
   surface: Surface
+  /** Grain laid over that background, also the same on every page. */
+  texture: Texture
   pages: Page[]
 }
 
 const surfaceOf = (v: unknown): Surface | undefined => (SURFACES.includes(v as Surface) ? (v as Surface) : undefined)
 
-/**
- * The background a page is drawn with. A Files page that hasn't been
- * given one defaults to matte: long lists of names read better on a
- * smooth, opaque surface than through textured glass.
- */
 const textureOf = (v: unknown): Texture | undefined => (TEXTURES.includes(v as Texture) ? (v as Texture) : undefined)
-
-/** The grain a page is drawn with: its own choice, else the one its surface implies. */
-export function pageTexture(layout: Layout, page: Page): Texture {
-  return page.texture ?? defaultTexture(pageSurface(layout, page))
-}
-
-export function pageSurface(layout: Layout, page: Page): Surface {
-  return page.surface ?? (page.kind === "files" ? "matte" : layout.surface)
-}
 export type State = {
   lastPage?: string
   /** Open tabs of the Files page, as URIs, and which one is in front. */
@@ -94,17 +78,20 @@ function validate(raw: unknown): Layout {
       kind,
       builtin: p.builtin === true || undefined,
       tree: kind === "widgets" ? (normalize(p.tree) ?? undefined) : undefined,
-      surface: surfaceOf(p.surface),
-      texture: textureOf(p.texture),
     })
   }
   // Built-in pages always exist, even if a hand edit dropped them.
   for (const b of d.pages) if (!ids.has(b.id)) pages.push(b)
+  // Backgrounds used to be chosen per page. A layout saved that way keeps
+  // the look of its first page, which is the one the menu opens on.
+  const first = (r.pages as Record<string, unknown>[]).find((p) => p && typeof p === "object")
+  const surface = surfaceOf(r.texture === undefined ? first?.surface : undefined) ?? surfaceOf(r.surface) ?? d.surface
   return {
     version: 1,
     opacity: num(r.opacity, d.opacity, 0.5, 1),
     gap: num(r.gap, d.gap, 0, 24),
-    surface: surfaceOf(r.surface) ?? d.surface,
+    surface,
+    texture: textureOf(r.texture) ?? textureOf(first?.texture) ?? defaultTexture(surface),
     pages,
   }
 }

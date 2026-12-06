@@ -162,12 +162,10 @@ export type ToolbarHooks = {
   reset(): void
   setOpacity(value: number): void
   setGap(value: number): void
-  /** Background for the page being edited. */
+  /** Pane background, for every page. */
   setSurface(surface: Surface): void
-  /** Grain for the page being edited. */
+  /** Grain over that background, for every page. */
   setTexture(texture: Texture): void
-  /** Use the current page's background and texture on every page. */
-  surfaceForAll(): void
 }
 
 /** Bottom-left controls in configure mode. */
@@ -183,7 +181,7 @@ export function createToolbar(hooks: ToolbarHooks) {
 
   const widget = (
     <box class="toolbar" orientation={Gtk.Orientation.VERTICAL} spacing={10} visible={false}>
-      {/* Appearance of the page being edited, above the main controls. */}
+      {/* Appearance, shared by every page, above the main controls. */}
       <box spacing={10}>
         <box class="btn" spacing={10}>
           <label label="background" />
@@ -191,12 +189,11 @@ export function createToolbar(hooks: ToolbarHooks) {
             <button
               class="text-btn"
               label={surface}
-              tooltipText={`Use the ${surface} background on this page`}
+              tooltipText={`Use the ${surface} background`}
               $={(self) => surfaceButtons.set(surface, self)}
               onClicked={() => hooks.setSurface(surface)}
             />
           ))}
-          <button class="text-btn" label="→ all pages" tooltipText="Use this page's background and texture on every page" onClicked={hooks.surfaceForAll} />
         </box>
         <box class="btn" spacing={10}>
           <label label="texture" />
@@ -204,7 +201,7 @@ export function createToolbar(hooks: ToolbarHooks) {
             <button
               class="text-btn"
               label={texture}
-              tooltipText={`Use the ${texture} texture on this page`}
+              tooltipText={`Use the ${texture} texture`}
               $={(self) => textureButtons.set(texture, self)}
               onClicked={() => hooks.setTexture(texture)}
             />
