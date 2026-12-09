@@ -20,7 +20,7 @@ const PRIORITY = GLib.PRIORITY_DEFAULT
 const FOLDER_METADATA = "unix::mode,time::modified,time::modified-usec,time::access,time::access-usec"
 
 /** Turns a GIO start/finish pair into a promise. */
-function call<T>(start: (done: (_: unknown, res: Gio.AsyncResult) => void) => void, finish: (res: Gio.AsyncResult) => T) {
+export function call<T>(start: (done: (_: unknown, res: Gio.AsyncResult) => void) => void, finish: (res: Gio.AsyncResult) => T) {
   return new Promise<T>((resolve, reject) =>
     start((_, res) => {
       try {
@@ -42,7 +42,7 @@ function query(file: Gio.File, cancellable: Gio.Cancellable | null) {
 }
 
 /** The entries of a folder, asked for a hundred at a time. */
-async function children(dir: Gio.File, cancellable: Gio.Cancellable | null): Promise<Gio.FileInfo[]> {
+export async function children(dir: Gio.File, cancellable: Gio.Cancellable | null): Promise<Gio.FileInfo[]> {
   const attrs = "standard::name,standard::type,standard::size"
   const en = await call(
     (cb) => dir.enumerate_children_async(attrs, NOFOLLOW, PRIORITY, cancellable, cb),

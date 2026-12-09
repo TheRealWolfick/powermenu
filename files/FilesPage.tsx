@@ -10,7 +10,8 @@ import type { BuiltPage } from "../layout/Deck"
 import { getState, updateState, type Page } from "../layout/config"
 import { detached, Key, timeMarkup } from "../panes/Pane"
 import type { PaneCtx } from "../panes/types"
-import { type Choice, isCancelled, isFolder, measure, namesIn, place, type Resolve, sameFileSystem, stampOf, Tally } from "./transfer"
+import { type Choice, children, deleteTree, isCancelled, isFolder, measure, namesIn, place, type Resolve, sameFileSystem, stampOf, Tally } from "./transfer"
+import { archiveStem, countEntries, extract, isArchive } from "./archive"
 
 const PLACES_WIDTH = 280
 const PREVIEW_WIDTH = 380
@@ -1135,6 +1136,80 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     }
   }
 
+  // ---- extracting archives ----
+
+  /** Asks which folder to extract the selected archive into, its name without the ending to start with. */
+  function startExtract() {
+    const info = selected()
+    if (!info || isDir(info) || !isArchive(info.get_display_name(), info.get_content_type())) return
+    const archive = fileOf(info)
+    const dir = archive.get_parent()
+    if (!archive.get_path() || !dir?.get_path()) return setStatus("Only archives on this computer can be extracted", true)
+    const folder = displayPath(dir.get_uri())
+    askName({
+      title: "Extract to",
+      initial: `${folder === "/" ? "" : folder}/${archiveStem(info.get_display_name())}`,
+      stem: false,
+      base: dir,
+      // A folder that exists already is fine: the conflict card asks what to do with it.
+      problem: (path) => {
+        const target = resolvePath(path, dir)
+        if (!target.get_path()) return "Only folders on this computer can be extracted to"
+        if (!target.get_parent()) return "Can't extract over the whole file system"
+        return null
+      },
+      done: (path) => void extractTo(archive, resolvePath(path, dir)),
+    })
+  }
+
+  /**
+   * Extracts into a hidden folder beside `target` first, then moves that into
+   * place the way a paste would: if `target` exists, the conflict card asks
+   * (merge, replace, keep both, skip).
+   */
+  async function extractTo(archive: Gio.File, target: Gio.File) {
+    const dir = target.get_parent()!
+    const temp = dir.get_child(`.${target.get_basename()}.wufufu-extract-${GLib.uuid_string_random().slice(0, 8)}`)
+    const { uri } = tab()
+    const job = startJob("Extracting", 1, false)
+    let ended = false
+    const finish = () => {
+      if (!ended) endJob(job)
+      ended = true
+    }
+    try {
+      // The folders on the way there, if they aren't yet.
+      if (!dir.query_exists(null)) dir.make_directory_with_parents(null)
+      temp.make_directory(null)
+      job.count = Math.max(1, await countEntries(archive.get_path()!, job.tally.cancellable))
+      job.measured = true
+      await extract(archive.get_path()!, temp.get_path()!, job.tally.cancellable, () => job.finished++)
+      finish()
+      // Into place: a rename, as it is on the same file system.
+      const remembered = new Map<ConflictKind, Choice>()
+      const placed = await place(temp, target, {
+        cut: true,
+        tally: new Tally(new Gio.Cancellable()),
+        resolve: (source, existing) => askConflict(source, existing, remembered),
+        counted: false,
+      })
+      if (!placed) setStatus("Extracting skipped")
+      else {
+        setStatus(`Extracted to "${placed.get_basename()}"`)
+        if (tab().uri === uri) {
+          settle([], [placed.get_uri()])
+          setTimeout(() => selectUris(new Set([placed.get_uri()])), 700)
+        }
+      }
+    } catch (e) {
+      setStatus(isCancelled(e) ? "Extracting stopped" : messageOf(e), !isCancelled(e))
+    } finally {
+      finish()
+      // Whatever is left: all of it if stopped or failed, what was skipped inside a merge.
+      if (temp.query_exists(null)) await deleteTree(temp).catch(() => {})
+    }
+  }
+
   // ---- conflicts: a pasted name that is taken ----
   // Asked in a card floating over the page. Esc or a click outside stops the paste.
 
@@ -1152,9 +1227,20 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     }
   }
 
+  // Two operations running at once (a paste and an extract, say) may both
+  // need to ask: they take turns, one card at a time.
+  let conflictTurn: Promise<unknown> = Promise.resolve()
+
   function askConflict(source: Gio.File, target: Gio.File, remembered: Map<ConflictKind, Choice>): Promise<Choice | null> {
+    const turn = conflictTurn.then(() => showConflict(source, target, remembered))
+    conflictTurn = turn.catch(() => {})
+    return turn
+  }
+
+  function showConflict(source: Gio.File, target: Gio.File, remembered: Map<ConflictKind, Choice>): Promise<Choice | null> {
     const folders = isFolder(source) && isFolder(target)
     const kind: ConflictKind = folders ? "folder" : "file"
+    // ("Apply to all" may have been ticked while this one waited its turn.)
     const known = remembered.get(kind)
     if (known) return Promise.resolve(known)
     return new Promise((resolve) => {
@@ -1203,6 +1289,11 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     /** Why `name` can't be used, or null if it can. */
     problem: (name: string) => string | null
     done: (name: string) => void
+    /**
+     * Takes a path rather than a name: relative to this folder, from ~ or
+     * from /. Tab completes folder names. The selection starts on the last part.
+     */
+    base?: Gio.File
   }
   let asking: NameAsk | null = null
 
@@ -1224,8 +1315,46 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     checkName()
     nameScrim.visible = true
     nameEntry.grab_focus()
+    // A path: select its last part, so typing replaces the name and keeps the folder.
+    const from = ask.base ? ask.initial.lastIndexOf("/") + 1 : 0
     const dot = ask.stem ? ask.initial.lastIndexOf(".") : -1
-    nameEntry.select_region(0, dot > 0 ? dot : -1)
+    nameEntry.select_region(from, dot > from ? dot : -1)
+  }
+
+  /** What a typed path names: relative to `base`, or from ~ or /. */
+  function resolvePath(text: string, base: Gio.File): Gio.File {
+    const t = text.trim()
+    const home = GLib.get_home_dir()
+    if (t === "~") return Gio.File.new_for_path(home)
+    if (t.startsWith("~/")) return Gio.File.new_for_path(home + t.slice(1))
+    if (t.startsWith("/")) return Gio.File.new_for_path(t)
+    return base.resolve_relative_path(t)
+  }
+
+  /** Tab in a path field: completes the last part to the folders it could be (as far as they agree). */
+  async function completePath() {
+    const ask = asking
+    if (!ask?.base) return
+    const text = nameEntry.text
+    const slash = text.lastIndexOf("/")
+    const head = text.slice(0, slash + 1)
+    const partial = text.slice(slash + 1)
+    const dir = head ? resolvePath(head, ask.base) : ask.base
+    let names: string[]
+    try {
+      names = (await children(dir, null))
+        .filter((info) => isDir(info) && info.get_name().startsWith(partial))
+        // Hidden folders only when asked for with a leading dot.
+        .filter((info) => partial.startsWith(".") || !info.get_name().startsWith("."))
+        .map((info) => info.get_name())
+    } catch {
+      return
+    }
+    if (asking !== ask || nameEntry.text !== text || names.length === 0) return
+    let common = names[0]
+    for (const name of names) while (!name.startsWith(common)) common = common.slice(0, -1)
+    nameEntry.text = head + common + (names.length === 1 ? "/" : "")
+    nameEntry.set_position(-1)
   }
 
   function closeName(): boolean {
@@ -1240,8 +1369,10 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
   function nameProblem(): string | null {
     const name = nameEntry.text.trim()
     if (!asking || !name) return ""
-    if (name.includes("/")) return "A name can't contain /"
-    if (name === "." || name === "..") return `"${name}" can't be used as a name`
+    if (!asking.base) {
+      if (name.includes("/")) return "A name can't contain /"
+      if (name === "." || name === "..") return `"${name}" can't be used as a name`
+    }
     return asking.problem(name)
   }
 
@@ -1551,6 +1682,8 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
             actions.append(action(`Open with ${app.get_display_name()}`, "application-x-executable-symbolic", () => open(info, app))),
           )
       }
+      if (!dir && isArchive(info.get_display_name(), type))
+        actions.append(action("Extract…", "package-x-generic-symbolic", startExtract))
       actions.append(action("Copy", "edit-copy-symbolic", () => copyFiles([info]), "Ctrl+C"))
       actions.append(action("Cut", "edit-cut-symbolic", () => copyFiles([info], true), "Ctrl+X"))
       actions.append(action("Copy path", "edit-copy-symbolic", () => copyPath([info]), "Ctrl+Shift+C"))
@@ -1990,12 +2123,18 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     // | sort <key> | favorite | newtab | closetab | hidden | status | places | place <path> (as clicking a place)
     // | newfolder | rename | name <text> (into the open name dialog, then Enter)
     // | launchers | launch terminal|nvim|file | conflict [skip|keep|replace|merge [all] | cancel]
-    // | pastepaths copy|cut <path>|<path>… | clickblank | monitored on|off
+    // | pastepaths copy|cut <path>|<path>… | clickblank | monitored on|off | extract
+    // | typename <text> | tab (completes the path) | nametext
     debug([op, ...rest]) {
       const arg = rest.join(" ")
       if (op === "go") goToTyped(arg)
       else if (op === "status") return `${tab().uri} | ${gone ? "GONE | " : ""}${status.label}`
       else if (op === "places") return JSON.stringify([...placeButtons.keys()])
+      else if (op === "extract") {
+        // As choosing Extract… on the selected archive: opens the name card.
+        startExtract()
+        return asking ? `${nameTitle.label}: ${nameEntry.text}` : status.label
+      }
       else if (op === "monitored") {
         // monitored on|off: GTK's own following of the folder, off to test the fallback (lookAtFolder).
         directory.monitored = arg !== "off"
@@ -2036,6 +2175,16 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
         if (op === "newfolder") newFolder()
         else startRename()
         return asking ? `${nameTitle.label}: ${nameEntry.text}` : status.label
+      } else if (op === "typename") {
+        // Puts text in the open name field without confirming: typename <text>
+        nameEntry.text = arg
+        nameEntry.set_position(-1)
+        return `${nameEntry.text} | ${nameError.label}`
+      } else if (op === "tab") {
+        void completePath()
+        return "completing"
+      } else if (op === "nametext") {
+        return nameEntry.text
       } else if (op === "name") {
         // Types a name into the open dialog and presses Enter.
         nameEntry.text = arg
@@ -2075,8 +2224,12 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     },
     key(keyval, mods) {
       const isTab = keyval === Gdk.KEY_Tab || keyval === Gdk.KEY_ISO_Left_Tab
-      // While naming, keys belong to the name field (Tab must not wander off behind the card).
-      if (asking) return isTab
+      // While naming, keys belong to the name field (Tab must not wander off behind
+      // the card; in a path field it completes folder names).
+      if (asking) {
+        if (isTab && asking.base) void completePath()
+        return isTab
+      }
       // While a conflict is asked: Tab and the arrows move between its controls,
       // Enter / Space press the one focused, and nothing reaches the page behind.
       if (conflictDone) {
