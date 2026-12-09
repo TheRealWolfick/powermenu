@@ -3,12 +3,14 @@ import Gio from "gi://Gio?version=2.0"
 import GLib from "gi://GLib?version=2.0"
 import GdkPixbuf from "gi://GdkPixbuf?version=2.0"
 import Pango from "gi://Pango?version=1.0"
+import Graphene from "gi://Graphene?version=1.0"
 import { execAsync } from "ags/process"
 import System from "system"
 import type { BuiltPage } from "../layout/Deck"
 import { getState, updateState, type Page } from "../layout/config"
 import { detached, Key, timeMarkup } from "../panes/Pane"
 import type { PaneCtx } from "../panes/types"
+import { type Choice, isCancelled, isFolder, measure, namesIn, place, type Resolve, sameFileSystem, stampOf, Tally } from "./transfer"
 
 const PLACES_WIDTH = 280
 const PREVIEW_WIDTH = 380
@@ -36,10 +38,24 @@ const ANIMATED_TYPES = new Set(["image/gif", "image/webp", "image/apng", "image/
 const ANIMATION_START_MS = 150
 /** How file managers mark files on the clipboard: "copy" or "cut", then one URI per line. */
 const COPIED_FILES = "x-special/gnome-copied-files"
+/** How long an operation runs before its progress bar appears; quicker ones never show one. */
+const PROGRESS_DELAY_MS = 300
 const TEXT_TYPES = /^(text\/|application\/(json|javascript|xml|x-shellscript|toml|x-yaml|x-desktop|sql))/
 
 type Tab = { uri: string; back: string[]; forward: string[] }
-type Place = { label: string; icon: string; uri: string; favorite?: boolean }
+type Place = {
+  label: string
+  icon: string
+  /** The drive's own icon, when it has one. */
+  gicon?: Gio.Icon | null
+  uri: string
+  favorite?: boolean
+  /** Instead of opening `uri`: for a drive that is not mounted yet. */
+  open?: () => void
+  tooltip?: string
+  /** A button at the end of the row, such as eject. */
+  action?: { icon: string; tooltip: string; run: () => void }
+}
 export type SortKey = "name" | "size" | "modified"
 type Sort = { key: SortKey; descending: boolean }
 
@@ -169,19 +185,6 @@ function filesContent(files: Gio.File[], verb?: "copy" | "cut"): Gdk.ContentProv
   return Gdk.ContentProvider.new_union(parts)
 }
 
-/** A path in `dir` for `name` that is not taken: "name (copy).ext", "name (copy 2).ext", … */
-function freePath(dir: string, name: string, isFolder: boolean): string {
-  const at = (n: string) => GLib.build_filenamev([dir, n])
-  if (!GLib.file_test(at(name), GLib.FileTest.EXISTS)) return at(name)
-  const dot = isFolder ? -1 : name.lastIndexOf(".")
-  const stem = dot > 0 ? name.slice(0, dot) : name
-  const ext = dot > 0 ? name.slice(dot) : ""
-  for (let n = 1; ; n++) {
-    const candidate = at(`${stem} (copy${n > 1 ? " " + n : ""})${ext}`)
-    if (!GLib.file_test(candidate, GLib.FileTest.EXISTS)) return candidate
-  }
-}
-
 let serial = 0
 
 /**
@@ -200,8 +203,9 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
 
   // ---- tabs ----
   const saved = getState().files
+  // Tabs whose folder has gone since are kept: opening one says so (see showGone).
   let tabs: Tab[] = (saved?.tabs ?? [])
-    .filter((uri) => typeof uri === "string" && Gio.File.new_for_uri(uri).query_exists(null))
+    .filter((uri) => typeof uri === "string")
     .map((uri) => ({ uri, back: [], forward: [] }))
   if (tabs.length === 0) tabs = [{ uri: homeUri(), back: [], forward: [] }]
   let active = Math.min(Math.max(saved?.active ?? 0, 0), tabs.length - 1)
@@ -269,10 +273,32 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
   let filterEntry: Gtk.Entry
   let listView!: Gtk.ListView
   let status: Gtk.Label
+  let progressBox: Gtk.Box
+  let progressLabel: Gtk.Label
+  let progressBar: Gtk.ProgressBar
+  let launchers: Gtk.Box
+  let goneBox: Gtk.Box
+  let listScroller: Gtk.ScrolledWindow
+  let goneHome: Gtk.Button
+  let nvimFile: Gtk.Button
   let backBtn: Gtk.Button
   let forwardBtn: Gtk.Button
   let previewBox: Gtk.Box
-  let renameEntry: Gtk.Entry | null = null
+  let overlay!: Gtk.Overlay
+  // The name dialog (new folder, rename): a card floating over the page.
+  let nameScrim: Gtk.Box
+  let nameCard: Gtk.Box
+  let nameTitle: Gtk.Label
+  let nameEntry: Gtk.Entry
+  let nameError: Gtk.Label
+  let conflictScrim: Gtk.Box
+  let conflictCard: Gtk.Box
+  let conflictTitle: Gtk.Label
+  let conflictExisting: Gtk.Label
+  let conflictIncoming: Gtk.Label
+  let conflictAll: Gtk.CheckButton
+  let conflictMerge: Gtk.Button
+  let conflictReplace: Gtk.Button
   /** Guards against a slow preview load landing after a newer selection. */
   let previewGeneration = 0
   /** The pending frame (or start) of the animated preview; 0 when nothing is playing. */
@@ -307,6 +333,102 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
   }
 
   // ---- places and favourites ----
+
+  // Drives as they are plugged in, mounted, unmounted and pulled out.
+  const volumes = Gio.VolumeMonitor.get()
+  volumes.connect("mount-added", () => {
+    renderPlaces()
+    // The drive the folder showing is on may be back.
+    if (gone) checkFolder()
+  })
+  volumes.connect("mount-changed", () => renderPlaces())
+  volumes.connect("volume-added", () => renderPlaces())
+  volumes.connect("volume-removed", () => {
+    renderPlaces()
+    checkFolder()
+  })
+  volumes.connect("volume-changed", () => renderPlaces())
+  volumes.connect("mount-removed", (_m, mount: Gio.Mount) => {
+    // Pulled out while showing: nothing is left to show there.
+    if (isInside(tab().uri, mount)) showGone(tab().uri)
+    else checkFolder()
+    renderPlaces()
+  })
+
+  const isInside = (uri: string, mount: Gio.Mount) => {
+    const file = Gio.File.new_for_uri(uri)
+    const top = mount.get_root()
+    return file.equal(top) || file.has_prefix(top)
+  }
+
+  /** Mounted drives (USB sticks, phones, network shares), then the plugged-in ones not mounted yet. */
+  function devicePlaces(): Place[] {
+    const places: Place[] = []
+    for (const mount of volumes.get_mounts()) {
+      if (mount.is_shadowed()) continue
+      const ejects = mount.can_eject()
+      places.push({
+        label: mount.get_name(),
+        icon: "drive-removable-media-symbolic",
+        gicon: mount.get_symbolic_icon(),
+        uri: mount.get_root().get_uri(),
+        action:
+          ejects || mount.can_unmount()
+            ? { icon: "media-eject-symbolic", tooltip: ejects ? "Eject" : "Unmount", run: () => unmount(mount) }
+            : undefined,
+      })
+    }
+    for (const volume of volumes.get_volumes()) {
+      if (volume.get_mount() || !volume.can_mount()) continue
+      const id = volume.get_uuid() ?? volume.get_identifier("unix-device") ?? volume.get_name()
+      places.push({
+        label: volume.get_name(),
+        icon: "drive-removable-media-symbolic",
+        gicon: volume.get_symbolic_icon(),
+        uri: `volume:${id}`,
+        open: () => mountVolume(volume),
+        tooltip: "Not mounted · click to mount",
+      })
+    }
+    return places
+  }
+
+  /** Asks for a password or the like, should the drive need one. */
+  const mountOperation = () => new Gtk.MountOperation({ parent: (root.get_root() as Gtk.Window | null) ?? null })
+
+  function mountVolume(volume: Gio.Volume) {
+    const name = volume.get_name()
+    setStatus(`Mounting "${name}"…`)
+    volume.mount(Gio.MountMountFlags.NONE, mountOperation(), null, (_v, res) => {
+      try {
+        volume.mount_finish(res)
+        const mount = volume.get_mount()
+        if (mount) navigate(mount.get_root().get_uri())
+        setStatus(`Mounted "${name}"`)
+      } catch (e) {
+        setStatus(messageOf(e), true)
+      }
+    })
+  }
+
+  function unmount(mount: Gio.Mount) {
+    const name = mount.get_name()
+    const ejects = mount.can_eject()
+    // Let go of the folder first, or the drive is busy.
+    if (isInside(tab().uri, mount)) navigate(homeUri())
+    setStatus(`${ejects ? "Ejecting" : "Unmounting"} "${name}"…`)
+    const done = (_m: unknown, res: Gio.AsyncResult) => {
+      try {
+        if (ejects) mount.eject_with_operation_finish(res)
+        else mount.unmount_with_operation_finish(res)
+        setStatus(ejects ? `"${name}" can be unplugged` : `Unmounted "${name}"`)
+      } catch (e) {
+        setStatus(messageOf(e), true)
+      }
+    }
+    if (ejects) mount.eject_with_operation(Gio.MountUnmountFlags.NONE, mountOperation(), null, done)
+    else mount.unmount_with_operation(Gio.MountUnmountFlags.NONE, mountOperation(), null, done)
+  }
 
   const isFavorite = (uri: string) => readFavorites().some((f) => f.uri === uri)
 
@@ -346,20 +468,43 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     while ((child = placesBox.get_first_child())) placesBox.remove(child)
     placeButtons.clear()
     const fixed = fixedPlaces()
-    const known = new Set([...fixed.top, ...fixed.bottom].map((p) => p.uri))
+    const devices = devicePlaces()
+    const known = new Set([...fixed.top, ...fixed.bottom, ...devices].map((p) => p.uri))
     const favorites: Place[] = readFavorites()
       .filter((f) => !known.has(f.uri))
-      .map((f) => ({ label: f.label || tabTitle(f.uri), icon: "folder-symbolic", uri: f.uri, favorite: true }))
+      .map((f) => ({
+        label: f.label || tabTitle(f.uri),
+        icon: "folder-symbolic",
+        uri: f.uri,
+        favorite: true,
+      }))
 
     const row = (place: Place) =>
       (
         <box>
-          <button class="row" hexpand $={(self) => placeButtons.set(place.uri, self)} onClicked={() => navigate(place.uri)}>
+          <button
+            class="row"
+            hexpand
+            $={(self) => placeButtons.set(place.uri, self)}
+            onClicked={() => (place.open ? place.open() : openPlace(place.uri))}
+          >
             <box spacing={10}>
-              <image iconName={place.icon} pixelSize={18} />
-              <label label={place.label} xalign={0} hexpand ellipsize={3} tooltipText={displayPath(place.uri)} />
+              <image gicon={place.gicon ?? Gio.ThemedIcon.new(place.icon)} pixelSize={18} />
+              <label
+                class={place.open ? "dim" : ""}
+                label={place.label}
+                xalign={0}
+                hexpand
+                ellipsize={3}
+                tooltipText={place.tooltip ?? displayPath(place.uri)}
+              />
             </box>
           </button>
+          {place.action && (
+            <button class="icon-btn" tooltipText={place.action.tooltip} valign={Gtk.Align.CENTER} onClicked={place.action.run}>
+              <image iconName={place.action.icon} pixelSize={14} />
+            </button>
+          )}
           {place.favorite && (
             <button class="icon-btn" tooltipText="Remove from places" valign={Gtk.Align.CENTER} onClicked={() => toggleFavorite(place.uri)}>
               <image iconName="window-close-symbolic" pixelSize={12} />
@@ -371,15 +516,23 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     detached(() => {
       fixed.top.forEach((p) => placesBox.append(row(p)))
       placesBox.append((<label class="section spaced places-heading" label="FAVOURITES" xalign={0} />) as Gtk.Widget)
-      if (favorites.length === 0)
-        placesBox.append(
-          (<label class="dim small places-hint" label="Star a folder to keep it here" xalign={0} wrap />) as Gtk.Widget,
-        )
       favorites.forEach((p) => placesBox.append(row(p)))
       placesBox.append((<label class="section spaced places-heading" label="DEVICES" xalign={0} />) as Gtk.Widget)
       fixed.bottom.forEach((p) => placesBox.append(row(p)))
+      // What is plugged in, set apart from the computer's own.
+      if (devices.length) placesBox.append((<Gtk.Separator class="places-divider" />) as Gtk.Widget)
+      devices.forEach((p) => placesBox.append(row(p)))
     })
     paintPlaces()
+    // Favourites on a drive that isn't connected show greyed out.
+    for (const f of favorites)
+      void reachable(f.uri).then((ok) => {
+        const button = placeButtons.get(f.uri)
+        if (!button) return
+        button.set_css_classes(ok ? ["row"] : ["row", "unavailable"])
+        button.tooltipText = ok ? null : `${displayPath(f.uri)} · can't be accessed right now`
+        paintPlaces()
+      })
   }
 
   function setStatus(text: string, error = false) {
@@ -388,18 +541,112 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     else status.remove_css_class("error-text")
   }
 
+  // ---- progress ----
+  // Copies, moves and trashings that take a while show a bar in the footer.
+  // Several at once share it.
+
+  type Job = {
+    verb: string
+    /** Top-level items asked for, and how many of them are done. */
+    count: number
+    finished: number
+    /** Bytes to copy, once they have been counted. */
+    total: number
+    measured: boolean
+    tally: Tally
+    started: number
+  }
+  const jobs = new Set<Job>()
+  let progressTimer = 0
+
+  function startJob(verb: string, count: number, measured = true): Job {
+    const job: Job = {
+      verb,
+      count,
+      finished: 0,
+      total: 0,
+      measured,
+      tally: new Tally(new Gio.Cancellable()),
+      started: GLib.get_monotonic_time(),
+    }
+    jobs.add(job)
+    progressTimer ||= GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+      paintProgress()
+      return GLib.SOURCE_CONTINUE
+    })
+    return job
+  }
+
+  function endJob(job: Job) {
+    jobs.delete(job)
+    if (jobs.size === 0 && progressTimer) {
+      GLib.source_remove(progressTimer)
+      progressTimer = 0
+    }
+    paintProgress()
+  }
+
+  function stopJobs() {
+    for (const job of jobs) job.tally.cancellable.cancel()
+  }
+
+  function paintProgress() {
+    const now = GLib.get_monotonic_time()
+    const shown = [...jobs].filter((job) => now - job.started >= PROGRESS_DELAY_MS * 1000)
+    progressBox.visible = shown.length > 0
+    if (shown.length === 0) return
+    let count = 0
+    let finished = 0
+    let total = 0
+    let done = 0
+    let measuring = false
+    for (const job of shown) {
+      count += job.count
+      finished += job.finished
+      if (!job.measured) measuring = true
+      total += job.total
+      done += job.tally.bytes + job.tally.current
+    }
+    const verb = shown.length === 1 ? shown[0].verb : `${shown.length} operations`
+    let text = `${verb} ${Math.min(finished + 1, count)} of ${count}`
+    if (measuring) {
+      progressBar.pulse()
+      text = `${verb} ${countOf(count)} · counting…`
+    } else if (total > 0) {
+      progressBar.fraction = Math.min(done / total, 1)
+      text += ` · ${formatSize(done)} of ${formatSize(total)}`
+    } else {
+      progressBar.fraction = finished / count
+    }
+    progressLabel.label = text
+    progressBox.tooltipText = text
+  }
+
+  /** Said ahead of the counts until the next folder is opened, so they can't push it out. */
+  let notice: { text: string; error: boolean } | null = null
+
+  function setNotice(text: string, error = false) {
+    notice = { text, error }
+    updateStatus()
+  }
+
   function updateStatus() {
+    // The message in the middle says it all.
+    if (gone) return setStatus("")
     const err = directory.get_error()
     if (err) return setStatus(err.message, true)
-    if (directory.is_loading()) return setStatus("Loading…")
+    const prefix = notice ? notice.text + " · " : ""
+    if (directory.is_loading()) return setStatus(prefix + "Loading…", notice?.error)
     const shown = selection.get_n_items()
     const total = directory.get_n_items()
     const hidden = total - shown
     const chosen = selection.get_selection().get_size()
     setStatus(
-      countOf(shown) +
+      prefix +
+        countOf(shown) +
         (chosen > 1 ? ` · ${chosen} selected` : "") +
         (hidden > 0 ? ` · ${hidden} ${filterText ? "filtered out or hidden" : "hidden"}` : ""),
+      notice?.error,
     )
   }
 
@@ -407,6 +654,18 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
 
   /** Points the list at the active tab's folder and refreshes everything around it. */
   function load() {
+    notice = null
+    gone = false
+    // The folder's modification time as it is read, for lookAtFolder to compare against.
+    const opened = tab().uri
+    seen = { uri: "", stamp: null }
+    void stampOf(Gio.File.new_for_uri(opened)).then((stamp) => {
+      if (tab().uri === opened && seen.uri !== opened) seen = { uri: opened, stamp }
+    })
+    goneBox.visible = false
+    watchFolder()
+    paintLaunchers()
+    checkFolder()
     const { uri } = tab()
     if (filterEntry.text) filterEntry.text = ""
     directory.set_file(Gio.File.new_for_uri(uri))
@@ -420,6 +679,176 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     updateStatus()
     persist()
   }
+
+  /**
+   * Whether a local folder can be opened now. Asked off the main thread and
+   * given up on after a while: a folder on a network share whose server has
+   * gone can leave the asking stuck. Remote locations are taken as they are
+   * (they can be slow to answer, and say so themselves when they fail).
+   */
+  function reachable(uri: string, ms = 1500): Promise<boolean> {
+    const file = Gio.File.new_for_uri(uri)
+    if (!file.get_path()) return Promise.resolve(true)
+    return new Promise((resolve) => {
+      const cancellable = new Gio.Cancellable()
+      const timer = setTimeout(() => {
+        cancellable.cancel()
+        resolve(false)
+      }, ms)
+      file.query_info_async("standard::type", Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_DEFAULT, cancellable, (_f, res) => {
+        clearTimeout(timer)
+        try {
+          resolve(file.query_info_finish(res).get_file_type() === Gio.FileType.DIRECTORY)
+        } catch {
+          resolve(false)
+        }
+      })
+    })
+  }
+
+  /**
+   * Whether the folder showing can't be reached (deleted, its drive pulled
+   * out or not plugged in): the list then gives way to a message saying so.
+   */
+  let gone = false
+
+  function showGone(uri: string) {
+    if (tab().uri !== uri || gone) return
+    gone = true
+    const hadFocus = listView.has_focus
+    // Nothing tells the list its folder has gone (a drive pulled out sends no
+    // events for its files), so it would go on showing what was there.
+    directory.set_file(null)
+    goneBox.visible = true
+    launchers.visible = false
+    selection.unselect_all()
+    updateStatus()
+    if (hadFocus) goneHome.grab_focus()
+  }
+
+  /**
+   * Reads the folder again, keeping the scroll position and selection. For
+   * when the list has missed a change: not every file system reports them
+   * (the list otherwise follows the folder by itself).
+   */
+  function refresh() {
+    if (gone) return
+    const adjustment = listScroller.get_vadjustment()
+    const scrolled = adjustment.get_value()
+    const kept = new Set(selectedItems().map((info) => fileOf(info).get_uri()))
+    const { uri } = tab()
+    directory.set_file(null)
+    directory.set_file(Gio.File.new_for_uri(uri))
+    const id = directory.connect("notify::loading", () => {
+      if (directory.loading) return
+      directory.disconnect(id)
+      if (tab().uri !== uri) return
+      selectUris(kept)
+      adjustment.set_value(scrolled)
+    })
+  }
+
+  /**
+   * After the menu's own changes to the folder showing: once the list has had
+   * a moment to notice, makes sure `gone` are out of it and `arrived` in it,
+   * and reads the folder again if not.
+   */
+  function settle(gone: string[], arrived: string[] = []) {
+    const { uri } = tab()
+    const dir = Gio.File.new_for_uri(uri)
+    setTimeout(() => {
+      if (tab().uri !== uri || directory.loading) return
+      const listed = new Set<string>()
+      for (let i = 0; i < directory.get_n_items(); i++) listed.add(fileOf(directory.get_item(i) as Gio.FileInfo).get_uri())
+      const inHere = (u: string) => !!Gio.File.new_for_uri(u).get_parent()?.equal(dir)
+      const stale = gone.some((u) => inHere(u) && listed.has(u)) || arrived.some((u) => inHere(u) && !listed.has(u))
+      if (stale) refresh()
+    }, 600)
+  }
+
+  // While the page shows, the folder is looked at every couple of seconds.
+  // The list normally follows the folder by itself, but that rests on file
+  // system events, and those don't always come: a drive pulled out sends
+  // none, and once one has been, GLib's watching can stop for every folder.
+  // So: when the folder's modification time moves (an entry added, removed
+  // or renamed), its names are compared with the list's, and the folder is
+  // read again if they differ. One look at a time, so a folder on a network
+  // share that has stopped answering can't pile them up.
+  let watchTimer = 0
+  let looking = false
+  /** The folder's modification time when last looked at, for the folder it was. */
+  let seen = { uri: "", stamp: "" as string | null }
+
+  async function lookAtFolder() {
+    if (looking || gone) return
+    const { uri } = tab()
+    const dir = Gio.File.new_for_uri(uri)
+    if (!dir.get_path()) return
+    looking = true
+    try {
+      const stamp = await stampOf(dir)
+      if (tab().uri !== uri) return
+      if (stamp === null) return checkFolder()
+      if (seen.uri !== uri) {
+        // First look since the folder was opened: nothing to compare yet.
+        seen = { uri, stamp }
+        return
+      }
+      if (stamp === seen.stamp || directory.loading) return
+      seen.stamp = stamp
+      const names = await namesIn(dir)
+      if (tab().uri !== uri || directory.loading) return
+      const listed = new Set<string>()
+      for (let i = 0; i < directory.get_n_items(); i++) listed.add((directory.get_item(i) as Gio.FileInfo).get_name())
+      const differs = names.size !== listed.size || [...names].some((n) => !listed.has(n))
+      if (differs) refresh()
+    } catch {
+      // Unreadable just now; the next look tries again.
+    } finally {
+      looking = false
+    }
+  }
+
+  function startWatching() {
+    watchTimer ||= GLib.timeout_add(GLib.PRIORITY_DEFAULT_IDLE, 2000, () => {
+      void lookAtFolder()
+      return GLib.SOURCE_CONTINUE
+    })
+  }
+  function stopWatching() {
+    if (watchTimer) GLib.source_remove(watchTimer)
+    watchTimer = 0
+  }
+
+  /** Re-checks the folder showing: shows it gone, or, if it has come back (drive plugged in again), reloads it. */
+  function checkFolder() {
+    const { uri } = tab()
+    void reachable(uri).then((ok) => {
+      if (tab().uri !== uri) return
+      if (!ok) showGone(uri)
+      else if (gone) load()
+    })
+  }
+
+  // The folder showing is watched, so that if it is deleted or moved away
+  // the tab leaves at once (the list on its own would just go empty).
+  let folderMonitor: Gio.FileMonitor | null = null
+
+  function watchFolder() {
+    folderMonitor?.cancel()
+    folderMonitor = null
+    const file = Gio.File.new_for_uri(tab().uri)
+    if (!file.get_path()) return
+    try {
+      folderMonitor = file.monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null)
+      folderMonitor.connect("changed", (_m, changed: Gio.File) => {
+        if (changed.equal(file)) checkFolder()
+      })
+    } catch {}
+  }
+
+  /** Opens a place or favourite (one that can't be reached shows as such: see showGone). */
+  const openPlace = (uri: string) => navigate(uri)
 
   function navigate(uri: string) {
     if (uri === tab().uri) return load()
@@ -506,6 +935,46 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     }
   }
 
+  // ---- terminal launchers (footer) ----
+
+  /** The user's terminal: $TERMINAL if set, else alacritty. */
+  const terminal = () => GLib.getenv("TERMINAL") || "alacritty"
+
+  /** Opens a terminal in the folder showing, running `command` if given. */
+  function openTerminal(command: string[] = []) {
+    const dir = Gio.File.new_for_uri(tab().uri).get_path()
+    if (!dir) return setStatus("Only folders on this computer can open in a terminal", true)
+    try {
+      const launcher = new Gio.SubprocessLauncher({ flags: Gio.SubprocessFlags.NONE })
+      launcher.set_cwd(dir)
+      launcher.spawnv(command.length ? [terminal(), "-e", ...command] : [terminal()])
+      ctx.close()
+    } catch (e) {
+      setStatus(messageOf(e), true)
+    }
+  }
+
+  /** The one file selected, if it is a file on this computer (what "nvim" on a file opens). */
+  function selectedLocalFile(): Gio.File | null {
+    const info = selected()
+    if (!info || isDir(info)) return null
+    const file = fileOf(info)
+    return file.get_path() ? file : null
+  }
+
+  function openSelectedInNvim() {
+    const file = selectedLocalFile()
+    if (file) openTerminal(["nvim", "--", file.get_path()!])
+  }
+
+  /** The launchers apply to folders on this computer; nvim on a file needs one file selected. */
+  function paintLaunchers() {
+    launchers.visible = !gone && !!Gio.File.new_for_uri(tab().uri).get_path()
+    const file = selectedLocalFile()
+    nvimFile.visible = !!file
+    nvimFile.tooltipText = file ? `Open ${file.get_basename()} in nvim` : null
+  }
+
   function copyPath(items: Gio.FileInfo[]) {
     const paths = items.map(fileOf).map((file) => file.get_path() ?? file.get_uri())
     execAsync(["wl-copy", "--", paths.join("\n")])
@@ -516,16 +985,23 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
   function trash(items: Gio.FileInfo[]) {
     let left = items.length
     const failed: string[] = []
+    let stopped = false
+    const job = startJob("Moving to trash", items.length)
     for (const info of items) {
-      fileOf(info).trash_async(GLib.PRIORITY_DEFAULT, null, (file, res) => {
+      fileOf(info).trash_async(GLib.PRIORITY_DEFAULT, job.tally.cancellable, (file, res) => {
         try {
           file!.trash_finish(res)
+          job.finished++
         } catch (e) {
-          failed.push(messageOf(e))
+          if (isCancelled(e)) stopped = true
+          else failed.push(messageOf(e))
         }
         if (--left > 0) return
-        const moved = items.length - failed.length
+        endJob(job)
+        settle(items.map((i) => fileOf(i).get_uri()))
+        const moved = job.finished
         if (failed.length) setStatus(failed[0] + (failed.length > 1 ? ` (and ${failed.length - 1} more)` : ""), true)
+        else if (stopped) setStatus(`Stopped · moved ${countOf(moved)} to the trash`)
         else setStatus(moved === 1 ? `Moved "${items[0].get_display_name()}" to the trash` : `Moved ${moved} items to the trash`)
       })
     }
@@ -576,52 +1052,267 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     })
   }
 
-  /** Copies (or, after a cut, moves) `uris` into `dir`; a name already taken there gets "(copy)" added. */
+  /**
+   * Copies (or, after a cut, moves) `uris` into `dir`. Where a name is taken
+   * the user chooses: replace, merge folders, skip or keep both. A copy
+   * pasted back where it came from is kept as "name (copy)" without asking.
+   */
   async function pasteFiles(uris: string[], cut: boolean, dir: string) {
     if (uris.length === 0) return setStatus("There are no files on the clipboard", true)
-    setStatus(`${cut ? "Moving" : "Copying"} ${countOf(uris.length)}…`)
+    const dest = Gio.File.new_for_path(dir)
     const failed: string[] = []
     const arrived = new Set<string>()
+    // "Apply to all", per kind of clash, for the rest of this paste.
+    const remembered = new Map<ConflictKind, Choice>()
+    const resolve: Resolve = (source, target) => askConflict(source, target, remembered)
+    let stopped = false
+
+    // What goes where, settled before any work starts.
+    const items: { source: Gio.File; target: Gio.File; choice?: Choice; counted: boolean }[] = []
     for (const uri of uris) {
       const source = Gio.File.new_for_uri(uri)
-      const path = source.get_path()
-      if (!path || !source.query_exists(null)) {
-        failed.push(`${source.get_basename() ?? uri} is no longer there`)
+      const name = source.get_basename() ?? uri
+      if (!source.get_path() || !source.query_exists(null)) {
+        failed.push(`${name} is no longer there`)
         continue
       }
+      const here = !!source.get_parent()?.equal(dest)
       // Cut and pasted where it already is: nothing to do.
-      if (cut && source.get_parent()?.get_path() === dir) continue
-      const folder = source.query_file_type(Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null) === Gio.FileType.DIRECTORY
-      const target = freePath(dir, source.get_basename()!, folder)
+      if (here && cut) continue
+      if (dest.equal(source) || dest.has_prefix(source)) {
+        failed.push(`"${name}" can't be pasted inside itself`)
+        continue
+      }
+      const target = dest.get_child(name)
+      let choice: Choice | undefined
+      if (here) choice = "keep"
+      else if (target.query_exists(null)) {
+        const answer = await resolve(source, target)
+        if (!answer) {
+          stopped = true
+          break
+        }
+        if (answer === "skip") continue
+        choice = answer
+      }
+      items.push({ source, target, choice, counted: !(cut && sameFileSystem(source, dest)) })
+    }
+    if (stopped) return setStatus("Paste cancelled")
+
+    if (items.length) {
+      const job = startJob(cut ? "Moving" : "Copying", items.length, false)
+      const { tally } = job
       try {
-        // cp and mv rather than GIO: they handle whole folders, and moves across file systems.
-        await execAsync(cut ? ["mv", "--", path, target] : ["cp", "-a", "--", path, target])
-        arrived.add(Gio.File.new_for_path(target).get_uri())
+        for (const item of items) if (item.counted) job.total += await measure(item.source, tally.cancellable)
+        job.measured = true
+        for (const { source, target, choice, counted } of items) {
+          try {
+            const placed = await place(source, target, { cut, tally, resolve, counted }, choice)
+            if (placed) arrived.add(placed.get_uri())
+          } catch (e) {
+            if (isCancelled(e)) throw e
+            failed.push(messageOf(e))
+          }
+          job.finished++
+        }
       } catch (e) {
-        failed.push(messageOf(e))
+        if (!isCancelled(e)) failed.push(messageOf(e))
+        else stopped = true
+      } finally {
+        endJob(job)
       }
     }
     // What was cut has moved; pasting it again would find nothing.
     const clipboard = root.get_clipboard()
-    if (cut && clipboard.is_local()) clipboard.set_content(null)
+    if (cut && !stopped && clipboard.is_local()) clipboard.set_content(null)
     if (failed.length) setStatus(failed[0] + (failed.length > 1 ? ` (and ${failed.length - 1} more)` : ""), true)
+    else if (stopped) setStatus(`Stopped · ${cut ? "moved" : "pasted"} ${countOf(arrived.size)}`)
     else setStatus(`${cut ? "Moved" : "Pasted"} ${countOf(arrived.size)}`)
     // Select what arrived, once the folder has noticed it.
-    if (arrived.size && Gio.File.new_for_uri(tab().uri).get_path() === dir) setTimeout(() => selectUris(arrived), 300)
+    if (Gio.File.new_for_uri(tab().uri).get_path() === dir) {
+      settle(cut ? uris : [], [...arrived])
+      if (arrived.size) setTimeout(() => selectUris(arrived), 700)
+    }
+  }
+
+  // ---- conflicts: a pasted name that is taken ----
+  // Asked in a card floating over the page. Esc or a click outside stops the paste.
+
+  /** Folder onto folder (which can merge), or anything else. */
+  type ConflictKind = "folder" | "file"
+  let conflictDone: ((choice: Choice | null) => void) | null = null
+
+  /** Size (or "Folder") and when it was last changed. */
+  function describeFile(file: Gio.File): string {
+    try {
+      const info = file.query_info("standard::type,standard::size,time::modified", Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null)
+      return `${isDir(info) ? "Folder" : formatSize(info.get_size())} · modified ${formatTime(info)}`
+    } catch {
+      return ""
+    }
+  }
+
+  function askConflict(source: Gio.File, target: Gio.File, remembered: Map<ConflictKind, Choice>): Promise<Choice | null> {
+    const folders = isFolder(source) && isFolder(target)
+    const kind: ConflictKind = folders ? "folder" : "file"
+    const known = remembered.get(kind)
+    if (known) return Promise.resolve(known)
+    return new Promise((resolve) => {
+      conflictTitle.label = `"${target.get_basename()}" already exists`
+      conflictExisting.label = `Already here: ${describeFile(target)}`
+      conflictIncoming.label = `Pasting: ${describeFile(source)}`
+      conflictMerge.visible = folders
+      conflictAll.active = false
+      conflictScrim.visible = true
+      ;(folders ? conflictMerge : conflictReplace).grab_focus()
+      conflictDone = (choice) => {
+        conflictDone = null
+        conflictScrim.visible = false
+        listView.grab_focus()
+        if (choice && conflictAll.active) remembered.set(kind, choice)
+        resolve(choice)
+      }
+    })
+  }
+
+  function closeConflict(): boolean {
+    if (!conflictDone) return false
+    conflictDone(null)
+    return true
+  }
+
+  /** Clicks on `scrim` outside `card` call `cancel`. */
+  function cancelOutside(scrim: Gtk.Widget, card: () => Gtk.Widget, cancel: () => void) {
+    const click = new Gtk.GestureClick()
+    click.connect("pressed", (_g, _n, x, y) => {
+      const [, bounds] = card().compute_bounds(scrim)
+      if (!bounds.contains_point(new Graphene.Point({ x, y }))) cancel()
+    })
+    scrim.add_controller(click)
+  }
+
+  // ---- naming: new folder, rename ----
+  // Both ask for a name in a card floating over the page. Enter confirms;
+  // Esc or a click outside the card cancels.
+
+  type NameAsk = {
+    title: string
+    initial: string
+    /** Preselect the name without its extension. */
+    stem: boolean
+    /** Why `name` can't be used, or null if it can. */
+    problem: (name: string) => string | null
+    done: (name: string) => void
+  }
+  let asking: NameAsk | null = null
+
+  /** `name` inside `dir`, or null if it is not a name a file can have. */
+  function childOf(dir: Gio.File, name: string): Gio.File | null {
+    try {
+      return dir.get_child_for_display_name(name)
+    } catch {
+      return null
+    }
+  }
+
+  const takenIn = (dir: Gio.File | null, name: string) => !!dir && !!childOf(dir, name)?.query_exists(null)
+
+  function askName(ask: NameAsk) {
+    asking = ask
+    nameTitle.label = ask.title
+    nameEntry.text = ask.initial
+    checkName()
+    nameScrim.visible = true
+    nameEntry.grab_focus()
+    const dot = ask.stem ? ask.initial.lastIndexOf(".") : -1
+    nameEntry.select_region(0, dot > 0 ? dot : -1)
+  }
+
+  function closeName(): boolean {
+    if (!asking) return false
+    asking = null
+    nameScrim.visible = false
+    listView.grab_focus()
+    return true
+  }
+
+  /** null when the name can be used; "" when it can't but there is nothing to say (empty). */
+  function nameProblem(): string | null {
+    const name = nameEntry.text.trim()
+    if (!asking || !name) return ""
+    if (name.includes("/")) return "A name can't contain /"
+    if (name === "." || name === "..") return `"${name}" can't be used as a name`
+    return asking.problem(name)
+  }
+
+  function checkName() {
+    const problem = nameProblem()
+    nameError.label = problem ?? ""
+    nameError.visible = !!problem
+  }
+
+  function confirmName() {
+    if (!asking || nameProblem() !== null) return
+    const { done } = asking
+    const name = nameEntry.text.trim()
+    closeName()
+    done(name)
+  }
+
+  function newFolder() {
+    const { uri } = tab()
+    const dir = Gio.File.new_for_uri(uri)
+    if (uri.startsWith("trash:")) return setStatus("Can't create a folder here", true)
+    let initial = "New folder"
+    for (let n = 2; takenIn(dir, initial); n++) initial = `New folder ${n}`
+    askName({
+      title: "New folder",
+      initial,
+      stem: false,
+      problem: (name) => (takenIn(dir, name) ? `"${name}" already exists here` : null),
+      done: (name) => {
+        const folder = childOf(dir, name)!
+        folder.make_directory_async(GLib.PRIORITY_DEFAULT, null, (_f, res) => {
+          try {
+            folder.make_directory_finish(res)
+            setStatus(`Created "${name}"`)
+            settle([], [folder.get_uri()])
+            // Select it, once the folder has noticed it.
+            if (tab().uri === uri) setTimeout(() => selectUris(new Set([folder.get_uri()])), 300)
+          } catch (e) {
+            setStatus(messageOf(e), true)
+          }
+        })
+      },
+    })
+  }
+
+  function startRename() {
+    const info = selected()
+    if (!info) return
+    const current = info.get_display_name()
+    const parent = fileOf(info).get_parent()
+    askName({
+      title: isDir(info) ? "Rename folder" : "Rename file",
+      initial: current,
+      stem: !isDir(info),
+      problem: (name) => (name !== current && takenIn(parent, name) ? `"${name}" already exists here` : null),
+      done: (name) => rename(info, name),
+    })
   }
 
   function rename(info: Gio.FileInfo, name: string) {
-    const next = name.trim()
-    renameEntry = null
-    if (!next || next === info.get_display_name()) return renderPreview()
-    fileOf(info).set_display_name_async(next, GLib.PRIORITY_DEFAULT, null, (file, res) => {
+    if (name === info.get_display_name()) return
+    const { uri } = tab()
+    fileOf(info).set_display_name_async(name, GLib.PRIORITY_DEFAULT, null, (file, res) => {
       try {
-        file!.set_display_name_finish(res)
-        setStatus(`Renamed to "${next}"`)
+        const renamed = file!.set_display_name_finish(res)
+        setStatus(`Renamed to "${name}"`)
+        settle([file!.get_uri()], [renamed.get_uri()])
+        if (tab().uri === uri) setTimeout(() => selectUris(new Set([renamed.get_uri()])), 300)
       } catch (e) {
-        setStatus(String((e as Error).message ?? e), true)
+        setStatus(messageOf(e), true)
       }
-      renderPreview()
     })
   }
 
@@ -766,11 +1457,11 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
               <image iconName="folder-symbolic" pixelSize={64} />
               <label class="preview-name" label={tabTitle(tab().uri)} ellipsize={2} />
               <label class="dim small" label={free} visible={!!free} />
-              <label class="dim small" label="Select something to preview it" />
             </box>
           ) as Gtk.Widget,
         )
         const actions = (<box orientation={Gtk.Orientation.VERTICAL} spacing={2} class="preview-actions" />) as Gtk.Box
+        actions.append(action("New folder", "folder-new-symbolic", newFolder, "Ctrl+Shift+N"))
         actions.append(action("Paste here", "edit-paste-symbolic", paste, "Ctrl+V"))
         previewBox.append(actions)
         return
@@ -824,9 +1515,7 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
       }
       previewBox.append(visual)
 
-      // Name, or the rename field while renaming.
-      if (renameEntry) previewBox.append(renameEntry)
-      else previewBox.append((<label class="preview-name" label={info.get_display_name()} xalign={0} wrap wrapMode={Pango.WrapMode.WORD_CHAR} lines={2} ellipsize={3} />) as Gtk.Widget)
+      previewBox.append((<label class="preview-name" label={info.get_display_name()} xalign={0} wrap wrapMode={Pango.WrapMode.WORD_CHAR} lines={2} ellipsize={3} />) as Gtk.Widget)
 
       const kind = dir ? "Folder" : Gio.content_type_get_description(type) || type
       const meta = (<label class="dim small" xalign={0} useMarkup wrap />) as Gtk.Label
@@ -869,22 +1558,6 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
       actions.append(action("Move to trash", "user-trash-symbolic", () => trash([info]), "Del"))
       previewBox.append(actions)
     })
-  }
-
-  function startRename() {
-    const info = selected()
-    if (!info) return
-    renameEntry = detached(
-      () =>
-        (
-          <entry class="rename" text={info.get_display_name()} onActivate={(self) => rename(info, self.text)} />
-        ) as Gtk.Entry,
-    )
-    renderPreview()
-    renameEntry.grab_focus()
-    // Preselect the name without its extension.
-    const dot = info.get_display_name().lastIndexOf(".")
-    renameEntry.select_region(0, dot > 0 && !isDir(info) ? dot : -1)
   }
 
   // ---- list rows ----
@@ -991,7 +1664,7 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
             onClicked={() => toggleFavorite(tab().uri)}
           />
         </box>
-        <scrolledwindow vexpand hscrollbarPolicy={Gtk.PolicyType.NEVER}>
+        <scrolledwindow class="hinted" vexpand hscrollbarPolicy={Gtk.PolicyType.NEVER}>
           <box class="list" orientation={Gtk.Orientation.VERTICAL} spacing={2} $={(self) => (placesBox = self)} />
         </scrolledwindow>
       </box>
@@ -1000,12 +1673,6 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
         <box class="tab-bar" spacing={4}>
           <box spacing={4} $={(self) => (tabBar = self)} />
           <box hexpand />
-          <box class="legend" spacing={8} valign={Gtk.Align.CENTER}>
-            <Key label="Ctrl+T" />
-            <label label="new tab" />
-            <Key label="Ctrl+W" />
-            <label label="close" />
-          </box>
         </box>
         <box class="file-toolbar" spacing={4}>
           <button class="icon-btn" tooltipText="Back (Alt+Left)" $={(self) => (backBtn = self)} onClicked={goBack}>
@@ -1016,6 +1683,9 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
           </button>
           <button class="icon-btn" tooltipText="Parent folder (Alt+Up)" onClicked={goUp}>
             <image iconName="go-up-symbolic" pixelSize={16} />
+          </button>
+          <button class="icon-btn" tooltipText="New folder (Ctrl+Shift+N)" onClicked={newFolder}>
+            <image iconName="folder-new-symbolic" pixelSize={16} />
           </button>
           <entry
             class="path"
@@ -1057,30 +1727,78 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
             <button class="sort-btn" tooltipText="Sort by date modified" $={(self) => sortButtons.set("modified", self)} onClicked={() => sortBy("modified")} />
           </box>
         </box>
-        <scrolledwindow vexpand hscrollbarPolicy={Gtk.PolicyType.NEVER}>
-          <Gtk.ListView
-            class="file-list"
-            model={selection}
-            factory={factory}
-            $={(self) => (listView = self)}
-            onActivate={(_v, position) => {
-              const info = selection.get_item(position) as Gio.FileInfo | null
-              if (info) open(info)
-            }}
-          />
-        </scrolledwindow>
+        <overlay vexpand>
+          <scrolledwindow
+            class="hinted"
+            vexpand
+            hscrollbarPolicy={Gtk.PolicyType.NEVER}
+            $={(self) => (listScroller = self)}
+          >
+            <Gtk.ListView
+              class="file-list"
+              model={selection}
+              factory={factory}
+              $={(self) => (listView = self)}
+              onActivate={(_v, position) => {
+                const info = selection.get_item(position) as Gio.FileInfo | null
+                if (info) open(info)
+              }}
+            />
+          </scrolledwindow>
+          <box
+            $type="overlay"
+            class="gone"
+            orientation={Gtk.Orientation.VERTICAL}
+            spacing={14}
+            halign={Gtk.Align.CENTER}
+            valign={Gtk.Align.CENTER}
+            visible={false}
+            $={(self) => (goneBox = self)}
+          >
+            <label class="gone-title" label="This location is inaccessible" />
+            <button class="btn" halign={Gtk.Align.CENTER} $={(self) => (goneHome = self)} onClicked={() => navigate(homeUri())}>
+              <box spacing={8}>
+                <image iconName="user-home-symbolic" pixelSize={16} />
+                <label label="Home" />
+              </box>
+            </button>
+          </box>
+        </overlay>
         <box class="pane-footer" spacing={8}>
           <label class="dim" hexpand xalign={0} ellipsize={3} $={(self) => (status = self)} />
-          <Key label="Enter" />
-          <label class="dim" label="open" />
-          <Key label="Backspace" />
-          <label class="dim" label="up" />
-          <Key label="Ctrl+C / X / V" />
-          <label class="dim" label="copy, cut, paste" />
-          <Key label="Ctrl+H" />
-          <label class="dim" label="hidden" />
-          <Key label="Drag" />
-          <label class="dim" label="drop on a window" />
+          <box class="transfer" spacing={8} visible={false} $={(self) => (progressBox = self)}>
+            <label class="small" xalign={1} ellipsize={3} $={(self) => (progressLabel = self)} />
+            <Gtk.ProgressBar
+              class="transfer-bar"
+              widthRequest={140}
+              valign={Gtk.Align.CENTER}
+              pulseStep={0.08}
+              $={(self) => (progressBar = self)}
+            />
+            <button class="icon-btn" tooltipText="Stop" valign={Gtk.Align.CENTER} onClicked={stopJobs}>
+              <image iconName="process-stop-symbolic" pixelSize={14} />
+            </button>
+          </box>
+          <box class="launchers" spacing={4} valign={Gtk.Align.CENTER} $={(self) => (launchers = self)}>
+            <button class="footer-btn" tooltipText="Open a terminal in this folder" onClicked={() => openTerminal()}>
+              <box spacing={6}>
+                <image iconName="utilities-terminal-symbolic" pixelSize={14} />
+                <label label="Terminal" />
+              </box>
+            </button>
+            <button class="footer-btn" tooltipText="Open this folder in nvim" onClicked={() => openTerminal(["nvim", "."])}>
+              <box spacing={6}>
+                <image iconName="folder-symbolic" pixelSize={14} />
+                <label label="nvim" />
+              </box>
+            </button>
+            <button class="footer-btn" visible={false} $={(self) => (nvimFile = self)} onClicked={openSelectedInNvim}>
+              <box spacing={6}>
+                <image iconName="text-x-generic-symbolic" pixelSize={14} />
+                <label label="nvim" />
+              </box>
+            </button>
+          </box>
         </box>
       </box>
 
@@ -1096,8 +1814,84 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     </box>
   ) as Gtk.Box
 
+  // The page: the tiles, and the name dialog floating over them when asked.
+  overlay = (
+    <overlay>
+      {root}
+      <box
+        $type="overlay"
+        class="name-scrim"
+        visible={false}
+        $={(self) => {
+          nameScrim = self
+          cancelOutside(self, () => nameCard, closeName)
+        }}
+      >
+        <box
+          class="name-card"
+          orientation={Gtk.Orientation.VERTICAL}
+          spacing={10}
+          halign={Gtk.Align.CENTER}
+          valign={Gtk.Align.CENTER}
+          hexpand
+          vexpand
+          widthRequest={440}
+          $={(self) => (nameCard = self)}
+        >
+          <label class="name-title" xalign={0} $={(self) => (nameTitle = self)} />
+          <entry
+            $={(self) => (nameEntry = self)}
+            onNotifyText={checkName}
+            onActivate={confirmName}
+          />
+          <label class="error-text small" xalign={0} wrap visible={false} $={(self) => (nameError = self)} />
+        </box>
+      </box>
+      <box
+        $type="overlay"
+        class="name-scrim"
+        visible={false}
+        $={(self) => {
+          conflictScrim = self
+          cancelOutside(self, () => conflictCard, closeConflict)
+        }}
+      >
+        <box
+          class="name-card"
+          orientation={Gtk.Orientation.VERTICAL}
+          spacing={8}
+          halign={Gtk.Align.CENTER}
+          valign={Gtk.Align.CENTER}
+          hexpand
+          vexpand
+          widthRequest={520}
+          $={(self) => (conflictCard = self)}
+        >
+          <label class="name-title" xalign={0} ellipsize={3} $={(self) => (conflictTitle = self)} />
+          <label class="dim small" xalign={0} ellipsize={3} $={(self) => (conflictExisting = self)} />
+          <label class="dim small" xalign={0} ellipsize={3} $={(self) => (conflictIncoming = self)} />
+          <box class="conflict-actions" spacing={8}>
+            <Gtk.CheckButton class="small" label="Apply to all" hexpand $={(self) => (conflictAll = self)} />
+            <button class="btn" onClicked={() => conflictDone?.("skip")}>
+              <label label="Skip" />
+            </button>
+            <button class="btn" onClicked={() => conflictDone?.("keep")}>
+              <label label="Keep both" />
+            </button>
+            <button class="btn" $={(self) => (conflictReplace = self)} onClicked={() => conflictDone?.("replace")}>
+              <label label="Replace" />
+            </button>
+            <button class="btn primary" $={(self) => (conflictMerge = self)} onClicked={() => conflictDone?.("merge")}>
+              <label label="Merge" />
+            </button>
+          </box>
+        </box>
+      </box>
+    </overlay>
+  ) as Gtk.Overlay
+
   selection.connect("selection-changed", () => {
-    renameEntry = null
+    paintLaunchers()
     renderPreview()
     updateStatus()
   })
@@ -1109,9 +1903,25 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
     return false
   })
   listView.add_controller(press)
+  // A click on empty space in the list (not on a row) clears the selection.
+  const blankClick = new Gtk.GestureClick()
+  blankClick.connect("pressed", (_g, _n, x, y) => {
+    for (let w = listView.pick(x, y, Gtk.PickFlags.DEFAULT); w && w !== listView; w = w.get_parent())
+      if (w.get_css_name() === "row") return
+    selection.unselect_all()
+    listView.grab_focus()
+  })
+  listView.add_controller(blankClick)
   selection.connect("items-changed", updateStatus)
   directory.connect("notify::loading", updateStatus)
-  directory.connect("notify::error", updateStatus)
+  directory.connect("notify::error", () => {
+    // A tab saved (or gone back to) on a folder that is no longer there.
+    const err = directory.get_error()
+    const missing =
+      err && (err.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND) || err.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_MOUNTED))
+    if (missing) showGone(tab().uri)
+    else updateStatus()
+  })
 
   renderPlaces()
   paintSort()
@@ -1124,7 +1934,7 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
 
   return {
     page,
-    widget: root,
+    widget: overlay,
     editable: false,
     panes: () => [],
     layout(w, h, gap) {
@@ -1139,10 +1949,19 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
       { name: names[2], x: area.w - PREVIEW_WIDTH, y: 0 },
     ],
     show() {
-      // Free space, trash contents and the like may have changed meanwhile.
+      // The folder may have gone while the menu was hidden.
+      checkFolder()
+      startWatching()
+      // Favourites' drives may have come or gone; free space, trash contents and the like changed.
+      renderPlaces()
       renderPreview()
     },
-    hide: stopAnimation,
+    hide() {
+      stopWatching()
+      stopAnimation()
+      closeName()
+      closeConflict()
+    },
     setEditing() {},
     setTree() {},
     addWidget() {},
@@ -1158,12 +1977,8 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
       return true
     },
     escape() {
-      if (renameEntry) {
-        renameEntry = null
-        renderPreview()
-        listView.grab_focus()
-        return true
-      }
+      if (closeConflict()) return true
+      if (closeName()) return true
       if (filterEntry.text) {
         filterEntry.text = ""
         listView.grab_focus()
@@ -1172,10 +1987,62 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
       return false
     },
     // go <path> | select <name> | also <name> | selection | copy | cut | paste | trash
-    // | sort <key> | favorite | newtab | closetab | hidden
+    // | sort <key> | favorite | newtab | closetab | hidden | status | places | place <path> (as clicking a place)
+    // | newfolder | rename | name <text> (into the open name dialog, then Enter)
+    // | launchers | launch terminal|nvim|file | conflict [skip|keep|replace|merge [all] | cancel]
+    // | pastepaths copy|cut <path>|<path>… | clickblank | monitored on|off
     debug([op, ...rest]) {
       const arg = rest.join(" ")
       if (op === "go") goToTyped(arg)
+      else if (op === "status") return `${tab().uri} | ${gone ? "GONE | " : ""}${status.label}`
+      else if (op === "places") return JSON.stringify([...placeButtons.keys()])
+      else if (op === "monitored") {
+        // monitored on|off: GTK's own following of the folder, off to test the fallback (lookAtFolder).
+        directory.monitored = arg !== "off"
+        return String(directory.monitored)
+      }
+      else if (op === "clickblank") {
+        // A click near the bottom of the list, below the rows when there are few.
+        const h = listView.get_height()
+        blankClick.emit("pressed", 1, 20, h - 5)
+        return JSON.stringify(selectedItems().map((i) => i.get_display_name()))
+      }
+      else if (op === "pastepaths") {
+        // As pasting, without the system clipboard: pastepaths copy|cut <path>|<path>…
+        const dir = Gio.File.new_for_uri(tab().uri).get_path()
+        if (!dir) return "not a local folder"
+        const uris = rest.slice(1).join(" ").split("|").map((p) => Gio.File.new_for_path(p).get_uri())
+        void pasteFiles(uris, rest[0] === "cut", dir)
+        return "pasting"
+      }
+      else if (op === "conflict") {
+        // What the open conflict card says; or answers it: conflict skip|keep|replace|merge [all]
+        if (!conflictDone) return "none"
+        if (!rest[0]) return `${conflictTitle.label} | merge: ${conflictMerge.visible}`
+        if (rest[0] === "cancel") return String(closeConflict())
+        conflictAll.active = rest[1] === "all"
+        conflictDone(rest[0] as Choice)
+        return "answered"
+      }
+      else if (op === "launchers") return JSON.stringify({ shown: launchers.visible, nvimFile: nvimFile.visible })
+      else if (op === "launch") {
+        // As clicking a footer button: terminal | nvim | file
+        if (arg === "terminal") openTerminal()
+        else if (arg === "nvim") openTerminal(["nvim", "."])
+        else if (arg === "file") openSelectedInNvim()
+        return status.label
+      }
+      else if (op === "newfolder" || op === "rename") {
+        if (op === "newfolder") newFolder()
+        else startRename()
+        return asking ? `${nameTitle.label}: ${nameEntry.text}` : status.label
+      } else if (op === "name") {
+        // Types a name into the open dialog and presses Enter.
+        nameEntry.text = arg
+        confirmName()
+        return asking ? `still open: ${nameError.label}` : "confirmed"
+      }
+      else if (op === "place") openPlace(Gio.File.new_for_path(arg).get_uri())
       else if (op === "sort") sortBy(arg as SortKey)
       else if (op === "favorite") toggleFavorite(tab().uri)
       else if (op === "newtab") newTab()
@@ -1207,6 +2074,24 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
       return `${tabs.length} tabs, active ${active}: ${displayPath(tab().uri)}, ${selection.get_n_items()} items`
     },
     key(keyval, mods) {
+      const isTab = keyval === Gdk.KEY_Tab || keyval === Gdk.KEY_ISO_Left_Tab
+      // While naming, keys belong to the name field (Tab must not wander off behind the card).
+      if (asking) return isTab
+      // While a conflict is asked: Tab and the arrows move between its controls,
+      // Enter / Space press the one focused, and nothing reaches the page behind.
+      if (conflictDone) {
+        const back = keyval === Gdk.KEY_ISO_Left_Tab || keyval === Gdk.KEY_Left || keyval === Gdk.KEY_Up
+        if (isTab || back || keyval === Gdk.KEY_Right || keyval === Gdk.KEY_Down) {
+          const dir = back ? Gtk.DirectionType.TAB_BACKWARD : Gtk.DirectionType.TAB_FORWARD
+          // Round from the last control to the first (and back).
+          if (!conflictCard.child_focus(dir)) {
+            conflictCard.get_root()?.set_focus(null)
+            conflictCard.child_focus(dir)
+          }
+          return true
+        }
+        return !(keyval === Gdk.KEY_Return || keyval === Gdk.KEY_KP_Enter || keyval === Gdk.KEY_space)
+      }
       const ctrl = (mods & Gdk.ModifierType.CONTROL_MASK) !== 0
       const alt = (mods & Gdk.ModifierType.ALT_MASK) !== 0
       const shift = (mods & Gdk.ModifierType.SHIFT_MASK) !== 0
@@ -1216,6 +2101,10 @@ export function buildFilesPage(page: Page, ctx: PaneCtx, onChanged: () => void):
         switch (Gdk.keyval_to_lower(keyval)) {
           case Gdk.KEY_t:
             newTab()
+            return true
+          case Gdk.KEY_n:
+            if (!shift) return false
+            newFolder()
             return true
           case Gdk.KEY_w:
             closeTab()

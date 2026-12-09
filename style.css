@@ -865,6 +865,95 @@ listview.file-list:focus-within > row:focus-visible {
   padding: 0 10px;
 }
 
-.places-hint {
-  padding: 2px 10px 4px 10px;
+/* ---- terminal launchers, in the files footer ---- */
+
+.footer-btn {
+  padding: 3px 10px;
+  border-radius: 7px;
+  border: 1px solid alpha(@text, 0.16);
+}
+
+.footer-btn:hover {
+  border-color: @hi;
+}
+
+.footer-btn label {
+  font-size: 13px;
+}
+
+/* ---- name dialog (new folder, rename) ---- */
+
+.name-scrim {
+  background-color: alpha(@ink, 0.5);
+  border-radius: 12px;
+}
+
+.name-card {
+  background-color: @ink;
+  background-image: linear-gradient(alpha(@accent, 0.1), alpha(@accent, 0.1));
+  border: 1px solid alpha(@hi, 0.6);
+  border-radius: 14px;
+  padding: 18px 20px;
+  box-shadow: 0 16px 48px alpha(black, 0.55);
+}
+
+.name-title {
+  color: @hi;
+  font-size: 14px;
+}
+
+/* Between the computer's own places and the drives plugged in. */
+.places-divider {
+  margin: 10px 10px 6px 10px;
+  background-color: alpha(@text, 0.09);
+  min-height: 1px;
+}
+
+/* ---- scroll hints ----
+ * GTK shows a scrolled window's undershoot only while more lies beyond
+ * that edge: a bar at the edge, fading into the list. */
+
+scrolledwindow.hinted undershoot.top,
+scrolledwindow.hinted undershoot.bottom {
+  background-repeat: no-repeat;
+  background-size: 100% 22px;
+}
+
+scrolledwindow.hinted undershoot.top {
+  background-position: top;
+  background-image: linear-gradient(to bottom, alpha(@hi, 0.6) 2px, alpha(@hi, 0.14) 2px, transparent);
+}
+
+scrolledwindow.hinted undershoot.bottom {
+  background-position: bottom;
+  background-image: linear-gradient(to top, alpha(@hi, 0.6) 2px, alpha(@hi, 0.14) 2px, transparent);
+}
+
+/* ---- file operations progress, in the files footer ---- */
+
+.transfer > label {
+  color: @dim;
+}
+
+progressbar.transfer-bar trough {
+  background-color: alpha(@text, 0.16);
+  border-radius: 999px;
+  min-height: 4px;
+}
+
+progressbar.transfer-bar progress {
+  background-color: @hi;
+  border-radius: 999px;
+  min-height: 4px;
+}
+
+/* A favourite on a drive that isn't connected. */
+.row.unavailable {
+  opacity: 0.45;
+}
+
+/* The folder showing can't be reached. */
+.gone-title {
+  color: @dim;
+  font-size: 16px;
 }
